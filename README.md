@@ -1,0 +1,487 @@
+# shrincstx — PQSB transaction types on SHRINCSnet, with native SHRINCS signatures
+
+`shrincstx` builds, signs, checks and broadcasts three kinds of post-quantum Bitcoin
+transactions on **SHRINCSnet** (<https://shrincsnet.com>), a public Bitcoin signet that runs a
+prototype soft fork with:
+
+- **P2MR** outputs (Pay-to-Merkle-Root, witness v2, `tb1z…` addresses), and
+- **SHRINCS** signatures, a stateful hash-based post-quantum scheme, checked by `OP_CHECKSIG`
+  inside script leaves of version `0xc2`.
+
+The three transaction types are ported from the `pytools/` folder of
+[PQSB](https://github.com/watersnake1/PQSB):
+
+| Type | PQSB tool | What it does |
+|---|---|---|
+| `pwlock` | `pwlock.py` | Coins locked to a password (SHA-256 preimage). The password can be required alone or together with a key. |
+| `attest` | `pqsb_attest.py` | A vault that publishes signed statements in an `OP_RETURN`. Each statement can name the next vault, forming a rotating identity. |
+| `multisig` | `pqsb_multisig.py` | A holder plus k of n co-signers, with a prepare → cosign → finalize flow and co-signer policies. |
+
+> Test coins only. The SHRINCSnet consensus code is unreviewed and its rules may change.
+> Keys are stored as plaintext JSON. Do not use any of this with real bitcoin.
+
+---
+
+## 1. Why this is much smaller than PQSB
+
+Stock Bitcoin script cannot check a post-quantum signature, so PQSB builds a one-time,
+hash-based "introspection signature" out of standard opcodes. That machinery includes:
+
+- about 113 HASH160 commitments;
+- four ECDSA "gates" per position;
+- `OP_CODESEPARATOR` chaining;
+- grinding `nLockTime`/`nSequence` on a GPU until the transaction digests fall near committed
+  secrets;
+- a 2.6 KB script, spendable only once.
+
+SHRINCSnet checks SHRINCS signatures natively. A post-quantum check is just
+`<49-byte SHRINCS key> OP_CHECKSIG`, so the security now comes from the **construction of the
+transaction and its script tree**, not from tricks inside the script:
+
+| PQSB machinery | Here |
+|---|---|
+| HASH160 commitments, ECDSA gates, `OP_CODESEPARATOR` chain | One `OP_CHECKSIG` on a SHRINCS key |
+| Grinding `nLockTime`/`nSequence` (GPU/CPU solver) | None; sign the BIP 341/342 sighash directly |
+| One-time vault, so attest *must* rotate to a change vault | SHRINCS signs many times; change can return to the same vault |
+| P2WSH relay limits (80 B items, 3,600 B script, 201 ops) | P2MR 0xc2 leaves: stack items up to 6,000 B |
+| Multisig co-signers were classical ECDSA | Every key is SHRINCS; the whole policy is post-quantum |
+| Signed password lock was post-quantum only via PQSB | Signed password lock uses a SHRINCS key |
+| `OP_CHECKMULTISIG` | `OP_CHECKSIGADD` (tapscript rules apply in 0xc2 leaves) |
+
+What stays the same in each type is its meaning: a hashlock, a signed statement bound to a
+vault identity, and a holder-plus-k-of-n policy.
+
+## 2. The rules this code relies on
+
+These come from `doc/p2mr-pqc.md` in
+[bitcoin-dev](https://github.com/shrincsnet/bitcoin-dev/tree/26-12-08-p2mr-shrincs-p521).
+
+- **Output:** `OP_2 <32-byte Merkle root>`. Leaves and branches use BIP 341's TapLeaf and
+  TapBranch tagged hashes. There is no internal key and no key path.
+- **Spend:** the witness is `<stack items…> <leaf script> <control block>`.
+  - The control block is the leaf version with its low bit set (`0xc3`), followed by the
+    sibling hashes up to the root.
+- **Every tree here has 2 leaves.** A one-leaf tree, or any leaf version other than
+  `0xc2`/`0xc4`, can be spent by *anyone* without running the script.
+  - Leaf **A** is the normal spending path.
+  - Leaf **B** is a timelocked recovery path:
+    `<N> OP_CHECKSEQUENCEVERIFY OP_DROP …`, with N defaulting to 576 blocks, about 1 day at
+    150 s per block.
+- **SHRINCS key:** 49 bytes, a `0x01` type byte followed by the 48-byte key.
+- **SHRINCS signature:**
+  - Its size depends on how it was signed:
+    - stateful: 548 B at counter 0, growing about 16 B per counter, up to 1,563 B at counter 64;
+    - stateless: 5,777 B.
+  - It always ends with a hash type byte. The byte is mandatory; this code uses `SIGHASH_ALL`.
+  - The signature hash is BIP 342's, with `key_version` set to the key type (`0x01`). It
+    commits to every input amount and script and every output.
+
+## 3. Prerequisites
+
+- **The SHRINCSnet binaries**, unpacked in this folder from
+  <https://shrincsnet.com/downloads/shrincsnet-bitcoin-d8b7845-x86_64-linux-gnu.tar.gz>
+  (default path `shrincsnet-bitcoin-d8b7845-x86_64-linux-gnu/bin`). Both the tarball and the
+  unpacked folder are gitignored.
+- **A running, synced node**, started with the bundled config:
+
+  ```bash
+  shrincsnet-bitcoin-d8b7845-x86_64-linux-gnu/bin/bitcoind \
+      -conf="$PWD/shrincsnet-bitcoin-d8b7845-x86_64-linux-gnu/bitcoin.conf" -daemon
+  ```
+
+  The node does the checking (`testmempoolaccept`) and the broadcasting (`sendrawtransaction`).
+  `--broadcast-via esplora` uses the explorer instead.
+- **Python 3.11 or newer.** Only the standard library is needed.
+  - The SHRINCS signer is the reference Python code from bitcoin-dev's test framework. It is
+    vendored, unmodified, in `shrincstx/vendor/test_framework`, pinned to commit `d8b7845`,
+    the commit the binaries were built from.
+  - To re-vendor it, run `scripts/vendor_test_framework.sh`.
+  - Speed: key generation takes about 0.8 s, a stateful signature 0.1 s, a stateless one 4 s.
+
+Optionally, copy `.env.example` to `.env` to change paths. Every setting has a working default.
+
+Run commands with `./stx …`, which is the same as `python3 -m shrincstx …`. Global flags come
+before the command:
+
+| Flag | Effect |
+|---|---|
+| `--json` | Machine-readable output. |
+| `--dry-run` | Sign and check with `testmempoolaccept`, then print the hex without broadcasting. |
+| `--stateless` | Sign statelessly instead of using a counter. |
+| `--broadcast-via node\|esplora` | Choose where to broadcast. |
+
+## 4. Setup
+
+### 4.1 The funder wallet (bitcoin-wallet)
+
+bitcoind's wallet can **pay to** P2MR addresses but cannot hold SHRINCS keys or sign P2MR
+spends. So there are two stores of keys:
+
+- **Funder wallet:** an ordinary descriptor wallet, created with `bitcoin-wallet`. It receives
+  faucet coins, funds the locks, and receives what the locks pay out.
+- **SHRINCS keystore** (`keys/shrincs-keystore.json`): every post-quantum key and its counter.
+
+```bash
+./stx wallet init
+```
+
+This does the following:
+
+1. Runs `bitcoin-wallet -signet -signetchallenge=… -wallet=shrincsnet-funder create`.
+   The challenge matters: the wallet file records the network magic derived from it, and
+   bitcoind refuses a wallet made for the default signet.
+2. Loads the wallet in bitcoind.
+3. Writes its private descriptors to **`keys/wallet-keys.txt`** with mode 600.
+4. Prints a receive address.
+
+The manual equivalent:
+
+```bash
+B=shrincsnet-bitcoin-d8b7845-x86_64-linux-gnu/bin
+$B/bitcoin-wallet -signet -signetchallenge=512103e315631984f5d5cbe7e95fe0cf05e9807e90a951c63fa4c01935e59286fb612551ae \
+    -wallet=shrincsnet-funder create
+$B/bitcoin-cli -signet loadwallet shrincsnet-funder
+$B/bitcoin-cli -signet -rpcwallet=shrincsnet-funder listdescriptors true > keys/wallet-keys.txt
+```
+
+Other wallet commands: `./stx wallet balance`, `./stx wallet address`, `./stx wallet dump-keys`.
+
+### 4.2 Coins from the faucet
+
+The faucet works in three steps:
+
+1. Request a challenge: `GET https://faucet.shrincsnet.com/api/challenge` returns
+   `{"challenge": "...", "bits": 18}`.
+2. Find a nonce such that `sha256("<challenge>:<nonce>")` starts with at least `bits` zero
+   bits. This takes about a second in Python.
+3. Claim: `POST /api/claim` with `{address, sats, challenge, nonce}`.
+
+`./stx faucet` does all three:
+
+```bash
+./stx faucet                         # to a new funder-wallet address, 0.1 sBTC
+./stx faucet --sats 100000000        # up to 1 sBTC per claim
+./stx faucet --address tb1z...       # or straight to any address, including a lock
+./stx faucet --info                  # faucet balance and limits
+```
+
+Limits: one claim per 15 minutes per IP and per address, and at most 5 sBTC per day per IP.
+Coins confirm in the next block, which takes about 150 s.
+
+### 4.3 Secrets and git
+
+`.gitignore` excludes `keys/`, `locks/`, `.env` and the binaries. `keys/` holds:
+
+- `wallet-keys.txt`: the funder wallet's descriptors;
+- `shrincs-keystore.json`: SHRINCS seeds, counters and random lock passwords;
+- `cosigner-*.json`: keystores for simulated co-signers.
+
+`locks/` holds the public lock descriptions, signing requests and signature files.
+
+## 5. SHRINCS keys and counters (read this)
+
+A SHRINCS key signs **statefully** with a one-time counter. Each key here has an unbalanced
+tree of depth 64, giving counters 0–64: **65 small signatures**. After that, or with
+`--stateless`, it signs **statelessly** (5,777 B; always safe, but larger and slower).
+
+> Signing two different messages with the same counter leaks the one-time key.
+
+`shrincstx` therefore protects counters as follows:
+
+- **Reserve before signing.** Under an exclusive file lock it writes `next_counter + 1` to
+  the keystore and fsyncs it *before* signing. A crash can waste a counter but never reuse one.
+- **Dry runs still use counters.** `--dry-run` signs, so it uses one up.
+- **Bad input uses none.** A spend that fails a check before signing (wrong password, policy
+  refusal, too-small amount) uses no counter.
+- **Never restore an old keystore copy onto a machine that signs.** A restored keystore has
+  stale counters.
+  - The safe way to use a backup is to sign only statelessly from it: `./stx --stateless …`.
+- **Inspect keys** with `./stx key list` and `./stx key show ID`.
+
+Each lock's keys are created automatically with names like `NAME-owner`, `NAME-vault` and
+`NAME-holder`. You can also create one yourself with `./stx key new ID`.
+
+## 6. Commands common to every lock
+
+```bash
+./stx locks                      # list lock files
+./stx status NAME                # scripts, unspent coins (via the explorer), spends
+./stx fund NAME --sats 200000    # pay to the lock from the funder wallet (default 1 sat/vB)
+```
+
+Every spend works the same way:
+
+1. Find the coin: `--outpoint TXID:N`, or by default the largest unspent output at the lock's
+   address.
+2. Size the fee from the exact signature size of the next counter (`--fee-rate`, default 1 sat/vB).
+3. Build the transaction:
+   - version 2;
+   - `nSequence` is `0xfffffffd` for leaf A, or the CSV value for leaf B;
+   - outputs are `--to` payments first, then the remainder (by default to a new funder-wallet
+     address), then any `OP_RETURN`.
+4. Sign: compute the BIP 342 signature hash (`key_version` 0x01, `SIGHASH_ALL`), sign it with
+   SHRINCS, and verify the signature locally.
+5. Check that the control block hashes up to the lock's Merkle root.
+6. Run the node's `testmempoolaccept`. Nothing is broadcast unless the node accepts it.
+7. Broadcast, record the spend in the lock file, and print a report.
+
+A report looks like this (from the live signed pwlock run):
+
+```
+== pwlock pw-sig: spend with the password (sig)
+  spent: 674a1173…2269:0 (200000 sats)
+  leaf: A: password + owner signature
+  leaf_script: OP_SHA256 7c2d003e… OP_EQUALVERIFY <shrincs:98623a92…> OP_CHECKSIG
+  witness_items: 549B, 32B, 86B, 33B
+  signatures: pw-sig-owner: 549 B SHRINCS (stateful counter 0)
+  outputs: #0 199667 sats -> tb1pkadg… (funder wallet), #1 0 sats -> OP_RETURN
+  txid: 9eee11e7a3fcd5b85187af08c1de3a9e479d978389c7ec422fa22ef70f08e45d
+  size: 864 B, weight 1329 WU, vsize 333 vB
+  fee: 333 sats (1.00 sat/vB)
+  node_check: testmempoolaccept: allowed
+  broadcast: yes, via node
+  links:
+    tx: https://mempool.shrincsnet.com/tx/9eee11e7…e45d
+    lock_address: https://mempool.shrincsnet.com/address/tb1zl7v3…
+```
+
+Open the `tx` link to follow the transaction. The SHRINCSnet explorer decodes P2MR witnesses
+and shows which leaf was spent. The REST API is also useful:
+
+```bash
+curl https://mempool.shrincsnet.com/api/tx/<txid>/status
+```
+
+---
+
+## 7. `pwlock`: password lock
+
+```
+leaf A (sig):   OP_SHA256 <sha256(pw)> OP_EQUALVERIFY <owner SHRINCS key> OP_CHECKSIG     witness: [sig, pw]
+leaf A (bare):  OP_SHA256 <sha256(pw)> OP_EQUAL                                           witness: [pw]
+leaf B:         <N> OP_CHECKSEQUENCEVERIFY OP_DROP <owner SHRINCS key> OP_CHECKSIG         witness: [sig]
+```
+
+- **sig:** needs both the password and the owner's post-quantum signature.
+- **bare:** needs only the password, as in a public bounty. **It can be front-run:** whoever
+  sees the spend in the mempool learns the password and can outbid it to their own address.
+  Its outputs, including any `OP_RETURN`, are not signed.
+- **Leaf B:** both variants have an owner key, so an unclaimed bounty or a forgotten password
+  can be recovered after N blocks.
+- **Password:** 1–520 bytes. PQSB's 80 B cap was a P2WSH relay rule. A warning is printed
+  below 16 bytes, because anyone can test guesses offline against the address.
+
+```bash
+./stx pwlock new mylock --type sig --random              # or --password-file F / --password P
+./stx fund mylock --sats 200000
+./stx pwlock spend mylock --use-stored --op-return-text "hello"   # or --password-file F
+./stx pwlock recover mylock                               # leaf B, after --recovery-blocks confirmations
+```
+
+With `--random`, the 32-byte password is stored in the keystore as `pwlock/<name>`, never in
+the lock file. `spend` checks `sha256(password)` before anything else, so a typo uses no
+counter. After a spend the password is public, because it is in the witness.
+
+## 8. `attest`: post-quantum signed attestations
+
+```
+leaf A:  <vault SHRINCS key> OP_CHECKSIG                                         witness: [sig]
+leaf B:  <N> OP_CHECKSEQUENCEVERIFY OP_DROP <recovery key> OP_CHECKSIG           witness: [sig]
+
+attestation tx:  input  = the vault coin, spent through leaf A
+                 output = payments (--to ADDR:SATS) ...
+                          change -> the same vault (default) | --next-vault LOCK | --change-to ADDR
+                          OP_RETURN <PQAT envelope>   (always exactly one, always last)
+```
+
+The `SIGHASH_ALL` SHRINCS signature commits to every output, including the `OP_RETURN`. So a
+valid spend from vault V proves that **whoever controls V's key wrote this payload**. A vault's
+address is its identity: publish it out of band.
+
+**PQAT envelope v2** (at most 80 B by default; `--allow-large` raises this to 1,000 B):
+
+| Bytes | Field |
+|---|---|
+| 0–3 | `PQAT` |
+| 4 | version `0x02` |
+| 5 | kind |
+| 6 | flags: bit 0 is CHAIN (the identity moves to the next vault) |
+| 7– | body |
+
+| Kind | Body |
+|---|---|
+| 1 | text (UTF-8, `--text`) |
+| 2 | SHA-256 of a document (`--doc FILE` or `--doc-sha256 HEX`) |
+| 3 | next vault, by output index (1 B) |
+| 4 | next vault, by 32-byte P2MR program (`--next-vault-program`) |
+| 5 | raw bytes (`--raw-hex`) |
+
+Differences from PQSB's v1 envelope:
+
+- Kind 4 carries a P2MR Merkle root instead of a P2WSH script hash.
+- Decoding is strict.
+- Rotation is optional, because SHRINCS signs many times.
+
+```bash
+./stx attest new alice                      # prints the identity address
+./stx fund alice --sats 300000
+./stx attest attest alice --text "statement #1"            # change returns to alice
+./stx attest new alice2
+./stx attest attest alice --text "moving on" --next-vault alice2   # CHAIN: change -> alice2
+./stx attest attest alice2 --doc paper.pdf                 # continue from the new vault
+./stx attest verify <txid> --expect-vault <alice address>  # anyone, no secrets needed
+./stx attest encode --text hi                              # preview the envelope bytes
+```
+
+`verify` fetches the transaction and the outputs it spends, from the node or the explorer. It
+then checks that:
+
+1. the leaf script and control block hash up to the spent output's Merkle root;
+2. the vault is the expected one;
+3. the SHRINCS signature is valid for the recomputed sighash;
+4. the transaction has exactly one envelope, and it is the last output.
+
+Finally it decodes the envelope. Each broadcast attestation is also appended to the public
+record `locks/<name>.attest.json`.
+
+## 9. `multisig`: holder + k-of-n co-signers, all post-quantum
+
+```
+leaf A:  <holder> OP_CHECKSIGVERIFY <c1> OP_CHECKSIG <c2> OP_CHECKSIGADD ... <cn> OP_CHECKSIGADD <k> OP_NUMEQUAL
+         witness (bottom -> top): [sig_cn ... sig_c1, holder_sig]     ("" for co-signers who do not sign)
+leaf B:  <N> OP_CHECKSEQUENCEVERIFY OP_DROP <c1> OP_CHECKSIG <c2> OP_CHECKSIGADD ... <k> OP_NUMEQUAL
+         witness: [sig_cn ... sig_c1]                                 (co-signers recover without the holder)
+```
+
+- **The holder can never spend alone.** A stolen holder keystore is not enough, which is the
+  point of PQSB's design.
+- **Exactly k co-signer signatures are used.** `OP_NUMEQUAL` needs the count to equal k, so
+  extra co-signer signatures are replaced with blanks.
+- **All keys are SHRINCS**, and n can be up to 16.
+- **Leaf B** lets the co-signers recover the coins after N blocks if the holder's key is lost.
+
+```bash
+# each co-signer, on their own machine (simulated here with one keystore file each)
+./stx multisig keygen alice --keystore keys/cosigner-alice.json     # -> locks/alice.pub.json
+./stx multisig keygen bob   --keystore keys/cosigner-bob.json
+./stx multisig keygen carol --keystore keys/cosigner-carol.json
+
+# the holder
+./stx multisig new vault --cosigner locks/alice.pub.json --cosigner locks/bob.pub.json \
+                         --cosigner locks/carol.pub.json --threshold 2
+./stx fund vault --sats 250000
+./stx multisig prepare vault --to tb1...:100000 --op-return-text "memo"   # -> locks/vault.request.json
+
+# co-signers check the request independently, then sign
+./stx multisig cosign locks/vault.request.json --key alice --keystore keys/cosigner-alice.json \
+                      --cosign-info locks/vault.cosign.json --policy policy.json --yes
+./stx multisig cosign locks/vault.request.json --key carol --keystore keys/cosigner-carol.json --yes
+
+# the holder adds their signature, checks, broadcasts
+./stx multisig finalize vault locks/vault.*.sig.json
+./stx multisig verify <txid>
+```
+
+**What a co-signer checks.** A co-signer never trusts the request's claims. Before it signs, it:
+
+1. rebuilds the leaf and Merkle path and checks them against the coin's address;
+2. confirms its own key is a member and that the leaf B timelock is set correctly;
+3. checks the amount and script of the coin it spends with its own node;
+4. recomputes the signature hash itself;
+5. applies its policy.
+
+The policy is checked **before** signing, so a refusal uses no counter. Possible policy rules
+(JSON):
+
+```json
+{"allowed_addresses": ["tb1p..."], "max_output_sats": 200000, "max_total_sats": 250000,
+ "max_fee": 5000, "max_fee_rate": 10, "allow_op_return": true}
+```
+
+**What `finalize` refuses:** stale signatures (for a different txid), signatures from keys
+outside the set, invalid signatures, and fewer than k distinct co-signers. The holder signs
+last, so a failed finalize uses none of the holder's counters.
+
+**Recovery (leaf B):** run `prepare vault --recovery`, then `cosign` by k co-signers, then
+`finalize`. A co-signer can join with `multisig join locks/vault.cosign.json --key ID` to get a
+copy of the lock file.
+
+**Fees.** `prepare` sizes the fee before co-signers sign, assuming each co-signer signature
+takes the largest stateful size (1,564 B). The real fee rate is therefore usually somewhat
+higher than requested.
+
+---
+
+## 10. Transactions broadcast during development
+
+All of these were accepted by the SHRINCSnet node and broadcast.
+
+| Type | Leaf | Transaction |
+|---|---|---|
+| core smoke test (`<key> CHECKSIG`) | A | [18df1563…a8a8](https://mempool.shrincsnet.com/tx/18df1563ecc6bf32bbe99552f9f07273434ed2696b6d8d5bacad7ca38afba8a8) |
+| pwlock sig (+ OP_RETURN) | A | [9eee11e7…e45d](https://mempool.shrincsnet.com/tx/9eee11e7a3fcd5b85187af08c1de3a9e479d978389c7ec422fa22ef70f08e45d) |
+| pwlock bare | A | [55a1769b…e291](https://mempool.shrincsnet.com/tx/55a1769babaa9f3b78bb50f8432de9d8c5625cb08f9c8176535915236920e291) |
+| attest #1 (change back to vault) | A | [d31282b4…3f30](https://mempool.shrincsnet.com/tx/d31282b4ac35449e1ab192651b333e4c8f0d8d0711e8741d45ec568753e13f30) |
+| attest #2 (CHAIN to next vault, counter 1) | A | [6db05d98…b32d](https://mempool.shrincsnet.com/tx/6db05d983ad4fda1e791272b5fa2c2c63e1dc0d7120f35a669eee8f3a164b32d) |
+| multisig 2-of-3 (alice + carol + holder) | A | [841b89ce…3322](https://mempool.shrincsnet.com/tx/841b89ce532b5341562fbc6b8ad4343fe25f60e448a9e0e8997601121b333322) |
+
+## 11. Tests
+
+```bash
+python3 -m unittest discover tests        # 56 tests, offline, ~45 s
+```
+
+The tests use a fake node and explorer (`tests/fakes.py`), so they run with no node and no
+network. They cover:
+
+- **Keystore:** counter reservation, including a simulated crash, and the stateless fallback.
+- **Signature sizes:** the size formula against the reference signer.
+- **Trees and signatures:** trees, control blocks and sighash binding.
+- **Each lock type's spend paths:** every signature and Merkle path is checked.
+- **The envelope:** round-trips and the rejection of malformed envelopes.
+- **Attest verify:** rejection of tampered transactions.
+- **Multisig witness order:** a small stack interpreter for
+  CHECKSIG/CHECKSIGVERIFY/CHECKSIGADD/NUMEQUAL/CSV proves the order is right.
+- **Multisig refusals:** stale, foreign and too-few signatures, and policy.
+
+The fakes cannot test consensus itself. That is covered by the live transactions in section 10,
+each accepted by the real node's `testmempoolaccept` first.
+
+## 12. Troubleshooting
+
+| Message | Meaning and fix |
+|---|---|
+| `node rejects the transaction: non-BIP68-final` | A leaf B spend made too early. Wait until the coin has `recovery_blocks` confirmations; `stx status NAME` shows it. |
+| `no unspent output at tb1z…` | Fund the lock (`stx fund`), or wait for the funding transaction to reach your node. |
+| Faucet `HTTP 429` / cooldown | One claim per 15 min per IP and per address. |
+| `Wallet file verification failed … not in recognized format` | The wallet was made by `bitcoin-wallet` without `-signetchallenge`. Use `stx wallet init`. |
+| Explorer timeouts | The UTXO lookup falls back to the lock's recorded fundings and the node, and broadcasting uses the node by default. |
+| `remainder … below dust` | The coin is too small for the outputs and fee. |
+
+## 13. Layout
+
+```
+stx                         wrapper for python3 -m shrincstx
+shrincstx/
+  cli.py                    argparse entry point; lock types register themselves
+  config.py                 settings from env / .env
+  keystore.py               SHRINCS keys and durable one-time counters
+  p2mr.py                   trees, tb1z addresses, control blocks, sighash, local checks, disassembler
+  node.py / esplora.py      bitcoin-cli wrapper / explorer REST client
+  faucet.py / wallet.py     faucet proof of work and claim / bitcoind funder wallet
+  envelope.py               PQAT v2
+  report.py                 human and JSON output
+  locks/common.py           lock files, coin lookup, outputs, fees, sign-check-broadcast
+  locks/pwlock.py, attest.py, multisig.py
+  vendor/test_framework/    bitcoin-dev test framework subset (MIT), pinned at d8b7845
+scripts/vendor_test_framework.sh
+tests/
+```
+
+## 14. References
+
+- SHRINCSnet documentation: <https://shrincsnet.com/llms-full.txt>
+- P2MR / PQC specification: <https://github.com/shrincsnet/bitcoin-dev/blob/26-12-08-p2mr-shrincs-p521/doc/p2mr-pqc.md>
+- SHRINCS: <https://delvingbitcoin.org/t/shrincs-324-byte-stateful-post-quantum-signatures-with-static-backups/2158>
+- Cryptography upgrade design: <https://delvingbitcoin.org/t/design-for-a-bitcoin-cryptography-upgrade/3338>
+- PQSB: <https://github.com/watersnake1/PQSB> (`pytools/`)
