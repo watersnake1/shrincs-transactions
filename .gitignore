@@ -1,0 +1,22 @@
+# --- secrets: never commit ---
+keys/
+*.keys.txt
+*keystore*.json
+.env
+.env.*
+!.env.example
+
+# lock files reference key ids and hold spend drafts; keep them local
+locks/
+
+# --- local binaries / downloads ---
+shrincsnet-bitcoin-*/
+*.tar.gz
+*.zip
+*Zone.Identifier
+
+# --- python / misc ---
+__pycache__/
+*.pyc
+*.hex
+.venv/
