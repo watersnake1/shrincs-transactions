@@ -14,17 +14,19 @@ class Esplora:
     def __init__(self, cfg):
         self.base = cfg.esplora
 
-    def _req(self, path, data=None, content_type="text/plain"):
+    def _req(self, path, data=None, content_type="text/plain", timeout=15):
         req = urllib.request.Request(self.base + path, data=data, headers={"User-Agent": USER_AGENT})
         if data is not None:
             req.add_header("Content-Type", content_type)
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read().decode()
         except urllib.error.HTTPError as e:
             raise EsploraError(f"{path}: HTTP {e.code}: {e.read().decode(errors='replace').strip()}") from None
         except urllib.error.URLError as e:
             raise EsploraError(f"{path}: {e.reason}") from None
+        except OSError as e:  # timeouts, resets
+            raise EsploraError(f"{path}: {e}") from None
 
     def get_json(self, path):
         return json.loads(self._req(path))
