@@ -83,8 +83,8 @@ def dump_keys(ctx):
 
 def balance(ctx):
     b = ctx.node.wallet_call("getbalances")["mine"]
-    return {"title": f"funder wallet {ctx.cfg.wallet}", "trusted": str(b["trusted"]),
-            "untrusted_pending": str(b["untrusted_pending"]), "immature": str(b["immature"])}
+    return {"title": f"funder wallet {ctx.cfg.wallet}", "trusted": f"{b['trusted']:.8f}",
+            "untrusted_pending": f"{b['untrusted_pending']:.8f}", "immature": f"{b['immature']:.8f}"}
 
 
 def address(ctx):
