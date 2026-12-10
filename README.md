@@ -425,11 +425,17 @@ All of these were accepted by the SHRINCSnet node and broadcast.
 | attest #2 (CHAIN to next vault, counter 1) | A | [6db05d98…b32d](https://mempool.shrincsnet.com/tx/6db05d983ad4fda1e791272b5fa2c2c63e1dc0d7120f35a669eee8f3a164b32d) |
 | multisig 2-of-3 (alice + carol + holder) | A | [841b89ce…3322](https://mempool.shrincsnet.com/tx/841b89ce532b5341562fbc6b8ad4343fe25f60e448a9e0e8997601121b333322) |
 | pwlock owner recovery (CSV 2 blocks) | B | [e970ff4b…9f71](https://mempool.shrincsnet.com/tx/e970ff4b95ecb647fd910ef5353df1a96baf43b8e94fa1651d7767704c569f71) |
+| attest #3 (kind 4: next vault by P2MR program) | A | [46c555db…9510](https://mempool.shrincsnet.com/tx/46c555db9ce333bb00e63c54766e955c4a7df49d1018502b79a2d3a95c7e9510) |
+| multisig recovery (bob + carol, no holder, CSV 2 blocks) | B | [af4477ec…4e42](https://mempool.shrincsnet.com/tx/af4477ec4075ae0e2523fc489e33cd2c7bf51d31c89991d255adce9cff904e42) |
+
+`stx attest verify` passed on attestations #1, #2 and #3, and `stx multisig verify` passed on both multisig
+spends. Both commands exit with status 1 on a wrong `--expect-vault` or a non-matching transaction.
+To repeat all of this in one run, use `python3 tests/live_signet.py --broadcast` (see section 11).
 
 ## 11. Tests
 
 ```bash
-python3 -m unittest discover tests        # 56 tests, offline, ~45 s
+python3 -m unittest discover tests        # 61 tests, offline, ~50 s
 ```
 
 The tests use a fake node and explorer (`tests/fakes.py`), so they run with no node and no
@@ -447,6 +453,15 @@ network. They cover:
 
 The fakes cannot test consensus itself. That is covered by the live transactions in section 10,
 each accepted by the real node's `testmempoolaccept` first.
+
+`tests/live_signet.py` repeats every live step end to end through the CLI, with a unique name prefix.
+It also writes a summary of txids to `locks/<prefix>.live-summary.json`.
+
+```bash
+python3 tests/live_signet.py                         # preflight and plan only, sends nothing
+python3 tests/live_signet.py --broadcast [--faucet]  # the real run (~10 min with the leaf-B steps)
+python3 tests/live_signet.py --broadcast --skip-recovery
+```
 
 ## 12. Troubleshooting
 
