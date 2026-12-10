@@ -26,6 +26,10 @@ class KeystoreError(RuntimeError):
     pass
 
 
+class CounterMoved(KeystoreError):
+    """The key's next counter changed between fee planning and signing (another process signed)."""
+
+
 def max_counter(structure):
     shape, depth = structure
     return depth if shape == 0 else (1 << depth) - 1
@@ -171,8 +175,11 @@ class Keystore:
             self._sk_cache[key_id] = sk
         return self._sk_cache[key_id]
 
-    def sign(self, key_id, msg, *, stateless=False, note=""):
-        """SHRINCS-sign msg (empty context). Returns (signature without hash type, counter or None)."""
+    def sign(self, key_id, msg, *, stateless=False, note="", expect_counter=False):
+        """SHRINCS-sign msg (empty context). Returns (signature without hash type, counter or None).
+
+        expect_counter: the counter (or None for stateless) the caller planned for, e.g. to size the
+        fee. If the key moved on meanwhile, CounterMoved is raised before anything is reserved."""
         with self._locked() as data:
             e = data["keys"].get(key_id)
             if e is None:
@@ -180,8 +187,11 @@ class Keystore:
             sk = self._seckey(key_id, e)
             ctr = None
             if not stateless and e["next_counter"] <= max_counter(tuple(e["structure"])):
-                # Reserve the counter durably BEFORE signing with it.
                 ctr = e["next_counter"]
+            if expect_counter is not False and ctr != expect_counter:
+                raise CounterMoved(f"key {key_id!r}: planned counter {expect_counter}, next is {ctr}")
+            if ctr is not None:
+                # Reserve the counter durably BEFORE signing with it.
                 e["next_counter"] = ctr + 1
             e["used"].append({"counter": ctr, "msg_sha256": hashlib.sha256(msg).hexdigest(), "note": note, "at": _now()})
             self._write(data)

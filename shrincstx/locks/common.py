@@ -11,7 +11,7 @@ from test_framework.script import CScript
 
 from .. import p2mr
 from ..esplora import Esplora, EsploraError
-from ..keystore import Keystore, atomic_write_json
+from ..keystore import CounterMoved, Keystore, atomic_write_json
 from ..node import Node, NodeError, btc
 from ..config import BLOCK_SECONDS
 from ..report import confirmation_hint
@@ -278,8 +278,21 @@ def fee_for(vsize, fee_rate):
     return math.ceil(vsize * float(fee_rate))
 
 
+def remainder_target(ctx, payments, sweep=None):
+    """Where the remainder goes: a bare --to ADDR if given, else `sweep`, else a new funder-wallet address."""
+    if any(p.sats is None for p in payments):
+        if sweep is not None:
+            raise LockError(f"a --to without :SATS and the change output ({sweep.label}) both want the "
+                            "remainder; give every --to an amount")
+        return None
+    return sweep if sweep is not None else default_sweep(ctx)
+
+
 def build_outputs(utxo_sats, payments, trailing, sweep, *, fee):
     """Payments (in order), then the sweep/change output with the remainder, then trailing outputs (OP_RETURN)."""
+    if sweep is not None and any(p.sats is None for p in payments):
+        # Two outputs claiming the remainder would silently drop one of them (e.g. attest's change).
+        raise LockError(f"a --to without :SATS and the change output ({sweep.label}) both want the remainder")
     fixed = sum(p.sats for p in payments if p.sats is not None)
     remainder = utxo_sats - fixed - fee - sum(o.nValue for o in trailing)
     outs, labels = [], []
@@ -407,20 +420,31 @@ def spend_single(ctx, lock, *, leaf_name, signer_key_id, extra_items=(), payment
     so extra_items[-1] is on top when the leaf script starts (e.g. the password)."""
     ks = keystore or ctx.keystore
     utxo = utxo or find_utxo(ctx, lock, outpoint)
-    if not payments and sweep is None:
-        sweep = default_sweep(ctx)
-    sig_size = [ks.expected_sig_size(signer_key_id, ctx.stateless)] if signer_key_id else []
-    sizes = leaf_witness_sizes(lock, leaf_name, sig_size + [len(x) for x in extra_items])
-    tx, fee, labels = plan_tx(utxo, list(payments), list(trailing), sweep, sequence, sizes, fee_rate=fee_rate, fee=fee)
-
+    sweep = remainder_target(ctx, list(payments), sweep)
     sigs, items = [], []
-    if signer_key_id:
-        # Signature hash: BIP 341/342 script path, key_version 0x01 (SHRINCS), SIGHASH_ALL,
-        # so it commits to every input amount/script and every output of this transaction.
-        sig, ctr = p2mr.sign_leaf(ks, signer_key_id, tx, [utxo.as_spent_output()], 0, lock.leaf(leaf_name),
-                                  stateless=ctx.stateless, note=sig_note(lock, leaf_name, utxo))
+    for attempt in range(3):
+        # The fee is sized for the signature of the counter we expect to use; signing refuses
+        # (without reserving anything) if another process used that counter meanwhile, and we re-plan.
+        planned = (None if ctx.stateless else ks.next_counter(signer_key_id)) if signer_key_id else None
+        sig_size = [ks.expected_sig_size(signer_key_id, ctx.stateless)] if signer_key_id else []
+        sizes = leaf_witness_sizes(lock, leaf_name, sig_size + [len(x) for x in extra_items])
+        tx, fee_paid, labels = plan_tx(utxo, list(payments), list(trailing), sweep, sequence, sizes,
+                                       fee_rate=fee_rate, fee=fee)
+        if not signer_key_id:
+            break
+        try:
+            # Signature hash: BIP 341/342 script path, key_version 0x01 (SHRINCS), SIGHASH_ALL,
+            # so it commits to every input amount/script and every output of this transaction.
+            sig, ctr = p2mr.sign_leaf(ks, signer_key_id, tx, [utxo.as_spent_output()], 0, lock.leaf(leaf_name),
+                                      stateless=ctx.stateless, note=sig_note(lock, leaf_name, utxo),
+                                      expect_counter=planned)
+        except CounterMoved:
+            if attempt == 2:
+                raise
+            continue
         items.append(sig)
         sigs.append(describe_sig(signer_key_id, sig, ctr))
+        break
     items.extend(extra_items)
     return finish(ctx, lock, tx, utxo, leaf_name, items, title=title, signatures=sigs, labels=labels,
                   extra=extra, warnings=warnings)

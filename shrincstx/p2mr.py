@@ -63,12 +63,13 @@ def leaf_sighash(tx, spent_outputs, input_index, leaf, key_version=KEY_TYPE_SHRI
     return p2mr_sighash(tx, spent_outputs, hash_type, input_index, leaf, key_version=key_version)
 
 
-def sign_leaf(keystore, key_id, tx, spent_outputs, input_index, leaf, *, stateless=False, note=""):
+def sign_leaf(keystore, key_id, tx, spent_outputs, input_index, leaf, *, stateless=False, note="",
+              expect_counter=False):
     """Sign input `input_index` through `leaf` with a keystore SHRINCS key.
 
     Returns (signature || SIGHASH_ALL, counter or None). The hash type byte is mandatory in 0xc2 leaves."""
     msg = leaf_sighash(tx, spent_outputs, input_index, leaf)
-    sig, ctr = keystore.sign(key_id, msg, stateless=stateless, note=note)
+    sig, ctr = keystore.sign(key_id, msg, stateless=stateless, note=note, expect_counter=expect_counter)
     full = sig + bytes([SIGHASH_ALL])
     if not verify_leaf_sig(keystore.pubkey(key_id), full, msg):
         raise RuntimeError("freshly made SHRINCS signature does not verify")

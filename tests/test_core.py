@@ -150,5 +150,87 @@ class TestP2MR(TmpKeystore):
             common.build_outputs(1_700, [pay], [], sweep, fee=500)
 
 
+class TestRobustness(unittest.TestCase):
+    """Fixes from review: remainder handling, fee/counter race, CLI module isolation."""
+
+    def setUp(self):
+        from tests import fakes
+        self.tmp = fakes.tmpdir()
+        self.ctx = fakes.make_ctx(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_bare_to_and_change_both_claiming_remainder_refused(self):
+        pay = common.Payment(b"\x51\x20" + b"\x01" * 32, None, "bare --to")
+        change = common.Payment(b"\x51\x20" + b"\x02" * 32, None, "vault change")
+        with self.assertRaises(common.LockError):
+            common.build_outputs(10_000, [pay], [], change, fee=500)
+        with self.assertRaises(common.LockError):
+            common.remainder_target(self.ctx, [pay], change)
+
+    def test_fixed_payments_only_sweep_rest_to_wallet(self):
+        pay = common.Payment(b"\x51\x20" + b"\x01" * 32, 1000, "pay")
+        target = common.remainder_target(self.ctx, [pay])
+        self.assertIsNotNone(target)
+        self.assertIn("funder wallet", target.label)
+        self.assertIsNone(common.remainder_target(self.ctx, [common.Payment(b"x", None, "bare")]))
+
+    def test_counter_moved_refuses_without_reserving(self):
+        ks = self.ctx.keystore
+        ks.new_key("k")
+        with self.assertRaises(ks_mod.CounterMoved):
+            ks.sign("k", b"\x01" * 32, expect_counter=5)
+        self.assertEqual(ks.next_counter("k"), 0)  # nothing reserved
+        self.assertEqual(ks.sign("k", b"\x01" * 32, expect_counter=0)[1], 0)
+
+    def test_spend_single_replans_when_another_process_signs(self):
+        ks = self.ctx.keystore
+        pk = ks.new_key("k")
+        lock = common.Lock.create(self.ctx.cfg, "race", "test",
+                                  [("A", CScript([pk, OP_CHECKSIG]), "key"),
+                                   ("B", common.recovery_leaf(2, [pk, OP_CHECKSIG]), "recovery")],
+                                  keys={"owner": common.key_record(ks, "k")}, params={}, recovery_blocks=2)
+        self.ctx.node.add_utxo(FAKE_TXID, 0, 100_000, lock.spk)
+        other = Keystore(ks.path)  # a second process using the same keystore file
+        orig = ks.sign
+        calls = []
+
+        def racing_sign(*a, **kw):
+            if not calls:
+                other.sign("k", b"\xee" * 32)  # takes counter 0 between fee planning and signing
+            calls.append(kw.get("expect_counter"))
+            return orig(*a, **kw)
+        ks.sign = racing_sign
+        res = common.spend_single(self.ctx, lock, leaf_name="A", signer_key_id="k", title="race")
+        self.assertEqual(calls, [0, 1])  # first attempt refused, re-planned for counter 1
+        self.assertIn("counter 1", res["signatures"][0])
+        self.assertEqual(ks.next_counter("k"), 2)
+        from test_framework.messages import tx_from_hex
+        tx = tx_from_hex(res["tx_hex"])
+        sig = tx.wit.vtxinwit[0].scriptWitness.stack[0]
+        self.assertEqual(len(sig), ks_mod.stateful_sig_size(1) + 1)
+        # the fee was sized for the signature actually used: exactly 1 sat/vB
+        self.assertEqual(100_000 - sum(o.nValue for o in tx.vout), tx.get_vsize())
+
+    def test_broken_lock_module_does_not_break_cli(self):
+        import importlib
+        from shrincstx import cli
+        real = importlib.import_module
+
+        def fake_import(name, package=None):
+            if name == ".locks.attest":
+                raise SyntaxError("simulated broken module")
+            return real(name, package)
+        cli.importlib.import_module = fake_import
+        try:
+            parser = cli.build_parser()
+        finally:
+            cli.importlib.import_module = real
+        cmds = parser._subparsers._group_actions[0].choices
+        self.assertIn("pwlock", cmds)
+        self.assertNotIn("attest", cmds)
+
+
 if __name__ == "__main__":
     unittest.main()

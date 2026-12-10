@@ -108,13 +108,12 @@ def build_parser():
     ls.set_defaults(func=_cmd_locks)
 
     for name in LOCK_TYPES:
+        # A broken lock module disables only its own command, never the whole CLI.
         try:
             mod = importlib.import_module(f".locks.{name}", __package__)
-        except ModuleNotFoundError as e:
-            if e.name and e.name.endswith(f"locks.{name}"):
-                continue
-            raise
-        mod.register(sub)
+            mod.register(sub)
+        except Exception as e:  # noqa: BLE001
+            print(f"warning: lock type '{name}' unavailable: {type(e).__name__}: {e}", file=sys.stderr)
     return p
 
 
@@ -126,6 +125,8 @@ def main(argv=None):
     try:
         result = args.func(ctx, args)
     except (LockError, NodeError, EsploraError, FaucetError, KeystoreError, ValueError) as e:
+        if getattr(e, "result", None):  # e.g. a verify report listing which checks failed
+            report.emit(e.result, ctx.as_json)
         print(f"error: {e}", file=sys.stderr)
         return 1
     if result is not None:

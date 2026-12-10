@@ -336,7 +336,7 @@ def prepare(ctx, name, *, to=(), fee_rate=1.0, fee=None, outpoint=None, op_retur
     cos, k = _cosigners(lock), lock.data["params"]["threshold"]
     utxo = common.find_utxo(ctx, lock, outpoint)
     payments = common.parse_to(ctx, to)
-    sweep = None if payments else common.default_sweep(ctx)
+    sweep = common.remainder_target(ctx, payments)
     trailing = [common.op_return_output(op_return_text.encode())] if op_return_text else []
     sequence = lock.data["recovery_blocks"] if recovery else common.SEQUENCE_RBF
 
@@ -684,21 +684,50 @@ def analyze_spend(tx, spent_outputs, input_index=0):
     return res
 
 
+def _fetch_tx(ctx, txid):
+    """A transaction by txid from the node, else the explorer; checked to hash to txid."""
+    try:
+        raw = ctx.node.getrawtransaction(txid, verbose=False)
+        raw = raw if isinstance(raw, str) else raw["hex"]
+    except Exception:  # noqa: BLE001  (node without the tx, or no node)
+        raw = ctx.esplora.tx_hex(txid)
+    tx = tx_from_hex(raw)
+    if tx.txid_hex != txid:
+        raise LockError(f"fetched transaction hashes to {tx.txid_hex}, not {txid}")
+    return tx
+
+
 def verify(ctx, txid):
-    raw = ctx.node.getrawtransaction(txid, verbose=False)
-    tx = tx_from_hex(raw if isinstance(raw, str) else raw["hex"])
+    """Check a multisig spend from chain data alone; raises (with the report attached) if anything fails."""
+    tx = _fetch_tx(ctx, txid)
     spent = []
     for vin in tx.vin:
-        prev = ctx.node.getrawtransaction(f"{vin.prevout.hash:064x}")
-        o = prev["vout"][vin.prevout.n]
-        spent.append(p2mr.spent_output(common._sats(o["value"]), bytes.fromhex(o["scriptPubKey"]["hex"])))
+        prev = _fetch_tx(ctx, f"{vin.prevout.hash:064x}")
+        o = prev.vout[vin.prevout.n]
+        spent.append(p2mr.spent_output(o.nValue, bytes(o.scriptPubKey)))
     result = {"title": f"multisig spend {txid}"}
+    good = 0
+    failures = []
     for i in range(len(tx.vin)):
         try:
-            result[f"input {i}"] = analyze_spend(tx, spent, i)
+            info = analyze_spend(tx, spent, i)
         except LockError as e:
             result[f"input {i}"] = f"not a multisig spend: {e}"
+            continue
+        result[f"input {i}"] = info
+        checks = ["control_block_ok", "all_signatures_valid", "count_matches_threshold"]
+        checks += ["sequence_ok"] if info["leaf"] == "B" else ["holder_signed"]
+        bad = [c for c in checks if not info.get(c)]
+        if bad:
+            failures.append(f"input {i}: {', '.join(bad)}")
+        else:
+            good += 1
+    result["title"] += ": VALID" if good and not failures else ": INVALID"
     result["links"] = {"tx": ctx.cfg.tx_url(txid)}
+    if failures or not good:
+        err = LockError("; ".join(failures) or "no multisig input in this transaction")
+        err.result = result
+        raise err
     return result
 
 

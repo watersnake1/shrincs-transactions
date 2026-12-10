@@ -238,12 +238,12 @@ def _append_record(lock, tx, decoded, data, next_info, change_index):
 def recover(ctx, name, *, to=(), fee_rate=1.0, fee=None, outpoint=None):
     """Leaf B: the recovery key after the relative timelock; default destination is the funder wallet."""
     lock = _load_vault(ctx, name)
-    utxo = common.find_utxo(ctx, lock, outpoint)
+    utxo = common.find_utxo(ctx, lock, outpoint, min_confirmations=lock.data["recovery_blocks"])
     common.recovery_check(lock, utxo)
     csv = lock.data["recovery_blocks"]
     return common.spend_single(
         ctx, lock, leaf_name="B", signer_key_id=lock.key_id("recovery"), extra_items=[],
-        payments=common.parse_to(ctx, to), sequence=csv, fee_rate=fee_rate, fee=fee, outpoint=utxo.outpoint,
+        payments=common.parse_to(ctx, to), sequence=csv, fee_rate=fee_rate, fee=fee, utxo=utxo,
         title=f"recovery of {lock.name}")
 
 
@@ -476,13 +476,8 @@ def _payload_kwargs(a):
 
 
 def _verify_cli(ctx, a):
-    try:
-        return verify(ctx, a.txid, expect_vault=a.expect_vault, input_index=a.input)
-    except LockError as e:
-        if getattr(e, "result", None):
-            from ..report import emit
-            emit(e.result, ctx.as_json)
-        raise
+    # On failure the CLI prints the attached report (e.result) before the error.
+    return verify(ctx, a.txid, expect_vault=a.expect_vault, input_index=a.input)
 
 
 def register(sub):
