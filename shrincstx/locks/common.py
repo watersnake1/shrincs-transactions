@@ -13,6 +13,7 @@ from .. import p2mr
 from ..esplora import Esplora, EsploraError
 from ..keystore import Keystore, atomic_write_json
 from ..node import Node, NodeError, btc
+from ..config import BLOCK_SECONDS
 from ..report import confirmation_hint
 
 SEQUENCE_RBF = 0xfffffffd      # leaf A spends: final, opt-in RBF, no relative lock
@@ -185,8 +186,9 @@ def _sats(value_btc):
     return int((Decimal(str(value_btc)) * 100_000_000).to_integral_value())
 
 
-def find_utxo(ctx, lock, outpoint=None):
-    """The coin to spend: an explicit TXID:VOUT, else the largest unspent output at the lock's address."""
+def find_utxo(ctx, lock, outpoint=None, min_confirmations=0):
+    """The coin to spend: an explicit TXID:VOUT, else the largest unspent output at the lock's address
+    with at least `min_confirmations` (falls back to the deepest coin so the caller can explain the wait)."""
     if outpoint:
         txid, vout = outpoint.rsplit(":", 1)
         out = ctx.node.gettxout(txid, int(vout))
@@ -204,13 +206,16 @@ def find_utxo(ctx, lock, outpoint=None):
         pass
     for f in lock.data["fundings"]:
         candidates.append((f["txid"], f["vout"]))
-    best = None
+    best = deepest = None
     for txid, vout in dict.fromkeys(candidates):
         out = ctx.node.gettxout(txid, vout)  # authoritative: the local node's UTXO set + mempool
         if out and bytes.fromhex(out["scriptPubKey"]["hex"]) == lock.spk:
             u = Utxo(txid, vout, _sats(out["value"]), lock.spk, int(out.get("confirmations", 0)))
-            if best is None or u.sats > best.sats:
+            if deepest is None or u.confirmations > deepest.confirmations:
+                deepest = u
+            if u.confirmations >= min_confirmations and (best is None or u.sats > best.sats):
                 best = u
+    best = best or deepest
     if best is None:
         raise LockError(f"no unspent output at {lock.address}; fund it first (shrincstx fund {lock.name} --sats N)")
     return best
@@ -394,14 +399,14 @@ def describe_sig(key_id, sig, ctr):
 
 
 def spend_single(ctx, lock, *, leaf_name, signer_key_id, extra_items=(), payments=(), trailing=(), sweep=None,
-                 sequence=SEQUENCE_RBF, fee_rate=1.0, fee=None, outpoint=None, title, extra=None, warnings=(),
-                 keystore=None):
+                 sequence=SEQUENCE_RBF, fee_rate=1.0, fee=None, outpoint=None, utxo=None, title, extra=None,
+                 warnings=(), keystore=None):
     """Spend a lock through a leaf that needs at most one SHRINCS signature.
 
     Witness stack (bottom first): [signature,] *extra_items, then script and control block,
     so extra_items[-1] is on top when the leaf script starts (e.g. the password)."""
     ks = keystore or ctx.keystore
-    utxo = find_utxo(ctx, lock, outpoint)
+    utxo = utxo or find_utxo(ctx, lock, outpoint)
     if not payments and sweep is None:
         sweep = default_sweep(ctx)
     sig_size = [ks.expected_sig_size(signer_key_id, ctx.stateless)] if signer_key_id else []
@@ -426,7 +431,7 @@ def recovery_check(lock, utxo):
     need = lock.data["recovery_blocks"]
     if utxo.confirmations < need:
         raise LockError(f"leaf B unlocks after {need} confirmations; {utxo.outpoint} has {utxo.confirmations} "
-                        f"(about {(need - utxo.confirmations) * 150 // 60} more minutes)")
+                        f"(about {(need - utxo.confirmations) * BLOCK_SECONDS // 60} more minutes)")
 
 
 # ---------------------------------------------------------------------------
