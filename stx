@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Convenience wrapper: ./stx <command> ...  ==  python3 -m shrincstx <command> ...
+cd "$(dirname "$(readlink -f "$0")")" && exec python3 -m shrincstx "$@"

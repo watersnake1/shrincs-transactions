@@ -1,5 +1,5 @@
 # --- secrets: never commit ---
-keys/
+/keys/
 *.keys.txt
 *keystore*.json
 .env
@@ -7,7 +7,7 @@ keys/
 !.env.example
 
 # lock files reference key ids and hold spend drafts; keep them local
-locks/
+/locks/
 
 # --- local binaries / downloads ---
 shrincsnet-bitcoin-*/
