@@ -424,6 +424,7 @@ All of these were accepted by the SHRINCSnet node and broadcast.
 | attest #1 (change back to vault) | A | [d31282b4…3f30](https://mempool.shrincsnet.com/tx/d31282b4ac35449e1ab192651b333e4c8f0d8d0711e8741d45ec568753e13f30) |
 | attest #2 (CHAIN to next vault, counter 1) | A | [6db05d98…b32d](https://mempool.shrincsnet.com/tx/6db05d983ad4fda1e791272b5fa2c2c63e1dc0d7120f35a669eee8f3a164b32d) |
 | multisig 2-of-3 (alice + carol + holder) | A | [841b89ce…3322](https://mempool.shrincsnet.com/tx/841b89ce532b5341562fbc6b8ad4343fe25f60e448a9e0e8997601121b333322) |
+| pwlock owner recovery (CSV 2 blocks) | B | [e970ff4b…9f71](https://mempool.shrincsnet.com/tx/e970ff4b95ecb647fd910ef5353df1a96baf43b8e94fa1651d7767704c569f71) |
 
 ## 11. Tests
 
