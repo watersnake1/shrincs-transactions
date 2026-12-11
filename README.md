@@ -383,6 +383,60 @@ then checks that:
 Finally it decodes the envelope. Each broadcast attestation is also appended to the public
 record `locks/<name>.attest.json`.
 
+### 8.1 `stx post`: type a message, put it on chain
+
+`stx post` is the interactive way to make an OP_RETURN transaction. It asks you three things:
+
+1. **Who posts.** It shows a menu of your attest vaults and their balances, plus two more choices:
+   - `n` makes a new attest vault and funds it from the P2MR wallet.
+   - `w` posts from the P2MR wallet itself.
+2. **The message.** One line of text.
+3. **Confirmation.** It shows a preview first, then asks before signing.
+
+```
+$ ./stx post
+Post as:
+  1) hyb-id              199,612 sats  key hyb-id-vault (hybrid)  tb1zvxt7…
+  4) id-alice3           299,076 sats  key id-alice3-vault (SHRINCS)  tb1zxfsr…
+  n) a new attest vault, funded from the P2MR wallet
+  w) the P2MR wallet itself (plain-text OP_RETURN, no PQAT signature identity)
+choose [1]:
+message: hello from stx post on SHRINCSnet
+
+About to post:
+  from       hyb-id (attest vault)  tb1zvxt7…
+  message    'hello from stx post on SHRINCSnet' (33 B)
+  OP_RETURN  40 B, PQAT v2 text envelope
+  spends     455b2847…57e4:0 (199,612 sats, 64 conf)
+  signer     hyb-id-vault (hybrid), stateful counter 1, 761 B signature
+  fee        383 sats (383 vB at 1 sat/vB); change returns to hyb-id
+sign and broadcast? [y/N]: y
+== posted: 'hello from stx post on SHRINCSnet'
+  txid: 477caf5b…e2b0
+  links:
+    tx: https://mempool.shrincsnet.com/tx/477caf5b…
+```
+
+What gets posted depends on who posts:
+
+| Poster | OP_RETURN contents | Who can prove authorship | Change goes to |
+|---|---|---|---|
+| attest vault | PQAT v2 text envelope (up to 73 B of text) | anyone, with `stx attest verify TXID --expect-vault ADDR` | the same vault |
+| P2MR wallet | the raw UTF-8 text (up to 80 B), which explorers show as plain text | no one: there is no identity claim | the P2MR wallet |
+
+- **Messages over the standard limit.** It asks whether to post a large OP_RETURN, up to about 1,000 B.
+  Only Core v30+ nodes relay one.
+- **No coins are spent before you confirm.** Answering `n`, or pressing Ctrl-C, signs nothing and
+  leaves the signing counter unused.
+- **The fee in the preview is the fee you pay.** It is sized for the exact signature of the counter
+  shown in the preview.
+- **Scripts.** Name the poster with `--vault NAME` or `--wallet`. Pass the message with `-m TEXT`,
+  or pipe it in on stdin. Add `--yes` to skip the confirmation prompt.
+
+  ```bash
+  echo "build 1234 passed" | ./stx post --vault id-alice3 --yes --json
+  ```
+
 ## 9. `multisig`: holder + k-of-n co-signers, all post-quantum
 
 ```
@@ -522,15 +576,17 @@ All of these were accepted by the SHRINCSnet node and broadcast.
 | `stx fund` combining two P2MR wallet coins (counters 1 and 2) | A (wallet) | [9b705bb9…d97c](https://mempool.shrincsnet.com/tx/9b705bb95d4c525570c061a044a537aa9c0aac892bb1b670f951f8c8edbbd97c) |
 | pwlock spend, everything back to the P2MR wallet | A | [dd1bf941…2143](https://mempool.shrincsnet.com/tx/dd1bf941256601ada95b355acc1d177dbdb67dbe62bf0f9eefebcdaa86de2143) |
 | `wallet sweep` of stray classical coins (a payment to a bitcoind address) into P2MR | – | [69ea9f31…2d55](https://mempool.shrincsnet.com/tx/69ea9f31685836617e29c37aa7f99205f1b117937aaea026401cc0e4bd5f2d55) |
+| `stx post` (interactive): message from the hybrid vault hyb-id, PQAT text | A | [477caf5b…e2b0](https://mempool.shrincsnet.com/tx/477caf5b1b7ebe83317e968843eec41945ecb2852dba43556e62093de94ae2b0) |
+| `stx post --wallet` (piped stdin): plain-text message from the P2MR wallet | A (wallet) | [e12ce16f…f1cf](https://mempool.shrincsnet.com/tx/e12ce16fd47adf013966d3ab6049420741a28000a5bbe4ac3907132f38edf1cf) |
 
-`stx attest verify` passed on attestations #1, #2 and #3, and `stx multisig verify` passed on both multisig
+`stx attest verify` passed on attestations #1, #2 and #3 and on the `stx post` vault message, and `stx multisig verify` passed on both multisig
 spends. Both commands exit with status 1 on a wrong `--expect-vault` or a non-matching transaction.
 To repeat all of this in one run, use `python3 tests/live_signet.py --broadcast` (see section 12).
 
 ## 12. Tests
 
 ```bash
-python3 -m unittest discover tests        # 76 tests, offline, ~70 s
+python3 -m unittest discover tests        # 84 tests, offline, ~80 s
 ```
 
 The tests use a fake node and explorer (`tests/fakes.py`), so they run with no node and no
@@ -545,6 +601,7 @@ network. They cover:
 - **Multisig witness order:** a small stack interpreter for
   CHECKSIG/CHECKSIGVERIFY/CHECKSIGADD/NUMEQUAL/CSV proves the order is right.
 - **Multisig refusals:** stale, foreign and too-few signatures, and policy.
+- **`stx post`:** the menu, re-prompts, declining (signs nothing), large messages, new vaults and piped input.
 
 The fakes cannot test consensus itself. That is covered by the live transactions in section 11,
 each accepted by the real node's `testmempoolaccept` first.
@@ -586,6 +643,7 @@ shrincstx/
   pqwallet.py               the P2MR wallet: coins, multi-input payments, funding, sweep, recovery
   wallet.py                 wallet setup (bitcoin-wallet bridge wallet + P2MR wallet)
   envelope.py               PQAT v2
+  post.py                   `stx post`: interactive OP_RETURN messages
   report.py                 human and JSON output
   locks/common.py           lock files, coin lookup, outputs, fees, sign-check-broadcast
   locks/pwlock.py, attest.py, multisig.py

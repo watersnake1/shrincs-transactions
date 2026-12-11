@@ -56,6 +56,20 @@ class Ctx:
 # Lock files: public description of a P2MR output (scripts, keys, address) plus
 # its funding and spend history. Secrets never go here; they stay in the keystore.
 # ---------------------------------------------------------------------------
+def all_locks(cfg):
+    """Every lock file in the locks directory (side files such as requests and records are skipped)."""
+    out = []
+    if os.path.isdir(cfg.locks_dir):
+        for fn in sorted(os.listdir(cfg.locks_dir)):
+            if fn.endswith(".json") and not fn.endswith((".request.json", ".attest.json", ".sig.json",
+                                                          ".pub.json", ".cosign.json")):
+                try:
+                    out.append(Lock.load(cfg, os.path.join(cfg.locks_dir, fn)))
+                except (LockError, KeyError, ValueError):
+                    pass
+    return out
+
+
 class Lock:
     def __init__(self, path, data):
         self.path = path
@@ -67,6 +81,10 @@ class Lock:
         if name.endswith(".json") or os.sep in name:
             return os.path.abspath(name)
         return os.path.join(cfg.locks_dir, f"{name}.json")
+
+    @classmethod
+    def exists(cls, cfg, name):
+        return os.path.exists(cls.path_for(cfg, name))
 
     @classmethod
     def create(cls, cfg, name, lock_type, leaves, *, keys, params, recovery_blocks):

@@ -4,7 +4,7 @@ import importlib
 import os
 import sys
 
-from . import config, faucet, pqwallet, report, wallet
+from . import config, faucet, post, pqwallet, report, wallet
 from .esplora import EsploraError
 from .faucet import FaucetError
 from .keystore import KeystoreError
@@ -55,15 +55,7 @@ def _cmd_key(ctx, a):
 
 
 def _all_locks(ctx):
-    out = []
-    if os.path.isdir(ctx.cfg.locks_dir):
-        for fn in sorted(os.listdir(ctx.cfg.locks_dir)):
-            if fn.endswith(".json") and not fn.endswith((".request.json", ".attest.json", ".sig.json")):
-                try:
-                    out.append(Lock.load(ctx.cfg, os.path.join(ctx.cfg.locks_dir, fn)))
-                except (LockError, KeyError, ValueError):
-                    pass
-    return out
+    return common.all_locks(ctx.cfg)
 
 
 def _cmd_locks(ctx, a):
@@ -146,6 +138,8 @@ def build_parser():
 
     ls = sub.add_parser("locks", help="list lock files")
     ls.set_defaults(func=_cmd_locks)
+
+    post.register(sub)
 
     for name in LOCK_TYPES:
         # A broken lock module disables only its own command, never the whole CLI.
