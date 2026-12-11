@@ -280,9 +280,13 @@ class TestVault(VaultCase):
 
     def test_change_to(self):
         lock = self.make_vault()
-        res = at.attest(self.ctx, "v1", text="closing", change_to=PAY_ADDR)
+        # change must stay in a quantum-safe P2MR output: a classical --change-to is refused
+        with self.assertRaises(common.LockError):
+            at.attest(self.ctx, "v1", text="closing", change_to=PAY_ADDR)
+        wallet = common.wallet_lock(self.ctx).address
+        res = at.attest(self.ctx, "v1", text="closing", change_to=wallet)
         tx = self.check_spend(lock, res)
-        self.assertEqual(at.address_of_spk(bytes(tx.vout[0].scriptPubKey)), PAY_ADDR)
+        self.assertEqual(at.address_of_spk(bytes(tx.vout[0].scriptPubKey)), wallet)
 
     def test_attest_argument_errors(self):
         self.make_vault()

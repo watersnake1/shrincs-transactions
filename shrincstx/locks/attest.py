@@ -160,7 +160,9 @@ def attest(ctx, name, *, text=None, doc=None, doc_sha256=None, raw_hex=None, ann
         sweep = Payment(p2mr.spk_of_program(program), None, f"{next_addr} (next vault)")
         next_info = {"address": next_addr, "program": program.hex(), "lock": next_lock.name if next_lock else None}
     elif change_to:
-        sweep = Payment(ctx.node.address_spk(change_to), None, f"{change_to} (change)")
+        spk = ctx.node.address_spk(change_to)
+        common.require_p2mr(spk, "--change-to")  # change we keep custody of stays quantum-safe
+        sweep = Payment(spk, None, f"{change_to} (change)")
     else:
         # A SHRINCS vault can sign many times, so its change can come straight back: same identity.
         sweep = Payment(lock.spk, None, f"{lock.address} (vault change)")
@@ -239,7 +241,7 @@ def _append_record(lock, tx, decoded, data, next_info, change_index):
 
 
 def recover(ctx, name, *, to=(), fee_rate=1.0, fee=None, outpoint=None):
-    """Leaf B: the recovery key after the relative timelock; default destination is the funder wallet."""
+    """Leaf B: the recovery key after the relative timelock; default destination is the P2MR wallet."""
     lock = _load_vault(ctx, name)
     utxo = common.find_utxo(ctx, lock, outpoint, min_confirmations=lock.data["recovery_blocks"])
     common.recovery_check(lock, utxo)
@@ -522,7 +524,7 @@ def register(sub):
     r = s.add_parser("recover", help="spend the vault with the recovery key after the timelock (leaf B)")
     r.add_argument("name")
     r.add_argument("--to", action="append", default=[], metavar="ADDR[:SATS]",
-                   help="destination(s); default: a new funder wallet address")
+                   help="destination(s); default: the P2MR wallet")
     r.add_argument("--fee-rate", type=float, default=1.0)
     r.add_argument("--fee", type=int)
     r.add_argument("--outpoint", metavar="TXID:N")

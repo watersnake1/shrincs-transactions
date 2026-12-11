@@ -28,6 +28,7 @@ class Config:
     datadir: str | None
     conf: str | None
     wallet: str
+    p2mr_wallet: str
     keystore: str
     locks_dir: str
     keys_dir: str
@@ -63,6 +64,7 @@ def load():
         datadir=path("SHRINCSNET_DATADIR", None),
         conf=path("SHRINCSNET_CONF", conf_default if os.path.exists(conf_default) else None),
         wallet=get("SHRINCSNET_WALLET", "shrincsnet-funder"),
+        p2mr_wallet=get("SHRINCSNET_P2MR_WALLET", "wallet"),
         keystore=path("SHRINCSNET_KEYSTORE", os.path.join(keys_dir, "shrincs-keystore.json")),
         locks_dir=path("SHRINCSNET_LOCKS_DIR", "locks"),
         keys_dir=keys_dir,

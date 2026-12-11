@@ -305,7 +305,7 @@ def _cmd_recover(ctx, a):
 
 def _spend_flags(s):
     s.add_argument("--to", action="append", default=[], metavar="ADDR[:SATS]",
-                   help="repeat for several; one bare ADDR takes the remainder (default: a funder wallet address)")
+                   help="repeat for several; one bare ADDR takes the remainder (default: the P2MR wallet)")
     f = s.add_mutually_exclusive_group()
     f.add_argument("--fee-rate", type=float, default=1.0, help="sat/vB (default 1)")
     f.add_argument("--fee", type=int, help="absolute fee in sats")

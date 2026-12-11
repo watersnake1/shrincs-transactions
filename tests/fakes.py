@@ -2,7 +2,9 @@
 
 FakeNode accepts every transaction in testmempoolaccept (real consensus checks happen in the
 live signet runs); tests still verify signatures and Merkle paths locally."""
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 from decimal import Decimal
@@ -66,15 +68,38 @@ class FakeEsplora:
         return self.node.sendrawtransaction(tx_hex)
 
 
-def make_ctx(tmpdir, dry_run=False, stateless=False):
-    """A Ctx whose keys/ and locks/ live in tmpdir, with fake node and explorer."""
+def _bare_ctx(tmpdir, dry_run=False, stateless=False):
     cfg = config.load()
     cfg.keys_dir = os.path.join(tmpdir, "keys")
     cfg.keystore = os.path.join(cfg.keys_dir, "shrincs-keystore.json")
     cfg.locks_dir = os.path.join(tmpdir, "locks")
+    cfg.p2mr_wallet = "wallet"
     node = FakeNode()
     return Ctx(cfg, dry_run=dry_run, stateless=stateless, node=node, esplora=FakeEsplora(node),
                keystore=Keystore(cfg.keystore))
+
+
+_TEMPLATE = None
+
+
+def _wallet_template():
+    """A P2MR wallet (keys + lock file) made once per test run and copied into each test's folder."""
+    global _TEMPLATE
+    if _TEMPLATE is None:
+        from shrincstx import pqwallet
+        d = tempfile.mkdtemp(prefix="stx-wallet-template-")
+        atexit.register(shutil.rmtree, d, True)
+        pqwallet.init(_bare_ctx(d))
+        _TEMPLATE = d
+    return _TEMPLATE
+
+
+def make_ctx(tmpdir, dry_run=False, stateless=False, wallet=True):
+    """A Ctx whose keys/ and locks/ live in tmpdir, with fake node and explorer, and (by default) a P2MR wallet."""
+    if wallet:
+        for sub in ("keys", "locks"):
+            shutil.copytree(os.path.join(_wallet_template(), sub), os.path.join(tmpdir, sub), dirs_exist_ok=True)
+    return _bare_ctx(tmpdir, dry_run, stateless)
 
 
 def tmpdir():

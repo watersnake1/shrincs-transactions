@@ -245,10 +245,29 @@ def op_return_output(data):
     return CTxOut(0, CScript([OP_RETURN, bytes(data)]))
 
 
+def wallet_lock(ctx):
+    """The P2MR wallet lock that custodies this user's coins (created by `stx wallet init`)."""
+    try:
+        return Lock.load(ctx.cfg, ctx.cfg.p2mr_wallet)
+    except LockError:
+        raise LockError("no P2MR wallet yet: run `stx wallet init` (all coins are kept in a P2MR output)") from None
+
+
 def default_sweep(ctx):
-    """A fresh address of the funder wallet, so test coins recycle."""
-    addr = ctx.node.new_wallet_address()
-    return Payment(ctx.node.address_spk(addr), None, f"{addr} (funder wallet)")
+    """Change and leftovers go to the user's P2MR wallet, so every coin we custody stays quantum-safe."""
+    w = wallet_lock(ctx)
+    return Payment(w.spk, None, f"{w.address} (P2MR wallet)")
+
+
+def is_p2mr_spk(spk):
+    spk = bytes(spk)
+    return len(spk) == 34 and spk[0] == 0x52 and spk[1] == 0x20  # OP_2 <32-byte Merkle root>
+
+
+def require_p2mr(spk, what):
+    """Refuse a non-P2MR destination for coins we keep custody of (change), since only P2MR is quantum-safe here."""
+    if not is_p2mr_spk(spk):
+        raise LockError(f"{what} must be a P2MR (tb1z…) address: change stays in quantum-safe outputs")
 
 
 # ---------------------------------------------------------------------------
@@ -333,18 +352,26 @@ def leaf_witness_sizes(lock, leaf_name, item_sizes):
     return list(item_sizes) + [len(leaf.script), len(p2mr.control_block(leaf))]
 
 
-def finish(ctx, lock, tx, utxo, leaf_name, stack_items, *, title, signatures=(), labels=(), extra=None, warnings=()):
+def finish(ctx, lock, tx, utxo, leaf_name, stack_items, **kw):
     """Attach the witness, check it locally and with the node, broadcast unless --dry-run, record, report.
 
     stack_items are the leaf script's inputs, bottom first; the script and control block are appended here."""
+    return finish_multi(ctx, lock, tx, [utxo], leaf_name, [stack_items], **kw)
+
+
+def finish_multi(ctx, lock, tx, utxos, leaf_name, stacks, *, title, signatures=(), labels=(), extra=None,
+                 warnings=()):
+    """finish() for a transaction whose inputs all spend coins of `lock` through the same leaf."""
     leaf = lock.leaf(leaf_name)
     cb = p2mr.control_block(leaf)
     # The node recomputes this too; checking first gives a clear error instead of a policy reject.
     if not p2mr.verify_control_block(leaf.script, cb, lock.program):
         raise LockError("control block does not commit to the lock's Merkle root")
-    w = CTxInWitness()
-    w.scriptWitness.stack = [bytes(x) for x in stack_items] + [bytes(leaf.script), cb]
-    tx.wit.vtxinwit = [w]
+    tx.wit.vtxinwit = []
+    for stack_items in stacks:
+        w = CTxInWitness()
+        w.scriptWitness.stack = [bytes(x) for x in stack_items] + [bytes(leaf.script), cb]
+        tx.wit.vtxinwit.append(w)
     tx_hex = tx.serialize().hex()
 
     accept = ctx.node.testmempoolaccept(tx_hex)
@@ -362,15 +389,17 @@ def finish(ctx, lock, tx, utxo, leaf_name, stack_items, *, title, signatures=(),
             raise LockError(f"broadcast returned {txid}, expected {tx.txid_hex}")
         broadcast = True
 
-    fee = utxo.sats - sum(o.nValue for o in tx.vout)
+    fee = sum(u.sats for u in utxos) - sum(o.nValue for o in tx.vout)
+    wit = [w.scriptWitness.stack for w in tx.wit.vtxinwit]
     result = {
         "title": title,
         "lock": f"{lock.name} ({lock.type})",
         "address": lock.address,
-        "spent": f"{utxo.outpoint} ({utxo.sats} sats)",
+        "spent": ", ".join(f"{u.outpoint} ({u.sats} sats)" for u in utxos),
         "leaf": f"{leaf_name}: {lock.data['leaves'][leaf_name]['role']}",
         "leaf_script": lock.data["leaves"][leaf_name]["asm"],
-        "witness_items": [f"{len(x)}B" for x in w.scriptWitness.stack],
+        "witness_items": ([f"{len(x)}B" for x in wit[0]] if len(wit) == 1 else
+                          [f"input {i}: " + ", ".join(f"{len(x)}B" for x in st) for i, st in enumerate(wit)]),
         "signatures": list(signatures),
         "outputs": [f"#{i} {o.nValue} sats -> {lbl or bytes(o.scriptPubKey).hex()}" for i, (o, lbl) in
                     enumerate(zip(tx.vout, list(labels) + [""] * len(tx.vout)))],
@@ -393,13 +422,26 @@ def finish(ctx, lock, tx, utxo, leaf_name, stack_items, *, title, signatures=(),
         result["warnings"].append("not broadcast; any SHRINCS counters used to sign are still spent")
 
     lock.record_spend({
-        "txid": tx.txid_hex, "leaf": leaf_name, "outpoint": utxo.outpoint, "broadcast": broadcast,
-        "at": now(), "fee": fee, "signatures": list(signatures),
+        "txid": tx.txid_hex, "leaf": leaf_name, "outpoint": ", ".join(u.outpoint for u in utxos),
+        "broadcast": broadcast, "at": now(), "fee": fee, "signatures": list(signatures),
     })
-    for i, o in enumerate(tx.vout):  # coins paid back to this same lock (e.g. attest change)
-        if bytes(o.scriptPubKey) == lock.spk and broadcast:
-            lock.record_funding(tx.txid_hex, i, o.nValue, "change")
+    if broadcast:
+        record_outputs(ctx, tx, lock)
     return result
+
+
+def record_outputs(ctx, tx, *locks):
+    """Note outputs of a broadcast tx that pay to known locks (this lock's change, the P2MR wallet)."""
+    targets = {bytes(lk.spk): lk for lk in locks}
+    try:
+        w = wallet_lock(ctx)
+        targets.setdefault(bytes(w.spk), w)
+    except LockError:
+        pass
+    for i, o in enumerate(tx.vout):
+        lk = targets.get(bytes(o.scriptPubKey))
+        if lk is not None:
+            lk.record_funding(tx.txid_hex, i, o.nValue, "change")
 
 
 def sig_note(lock, leaf_name, utxo):
@@ -462,23 +504,6 @@ def recovery_check(lock, utxo):
 # ---------------------------------------------------------------------------
 # Generic commands shared by every lock type
 # ---------------------------------------------------------------------------
-def fund(ctx, lock, sats, fee_rate=1.0):
-    """Pay `sats` from the funder wallet (bitcoind) to the lock's tb1z address."""
-    txid = ctx.node.call("sendtoaddress", f"address={lock.address}", f"amount={btc(sats)}",
-                         f"fee_rate={fee_rate}", wallet=ctx.cfg.wallet, named=True)
-    tx = ctx.node.getrawtransaction(txid)
-    vout = next(o["n"] for o in tx["vout"] if bytes.fromhex(o["scriptPubKey"]["hex"]) == lock.spk)
-    lock.record_funding(txid, vout, sats, f"wallet {ctx.cfg.wallet}")
-    return {
-        "title": f"funded {lock.name}",
-        "lock": f"{lock.name} ({lock.type})",
-        "address": lock.address,
-        "funding": f"{txid}:{vout} ({sats} sats)",
-        "links": {"tx": ctx.cfg.tx_url(txid), "lock_address": ctx.cfg.address_url(lock.address)},
-        "next": [confirmation_hint()],
-    }
-
-
 def status(ctx, lock):
     utxos = []
     try:

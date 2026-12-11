@@ -14,6 +14,9 @@ so every transaction passes the node's testmempoolaccept before it is broadcast.
   4. multisig 2-of-3: prepare -> cosign x2 (separate keystores) -> finalize -> `multisig verify`
   5. once the recovery coins are 2 blocks deep: pwlock leaf B and multisig leaf B (co-signers only)
 
+Coins come from the P2MR wallet (`stx wallet init` makes it; `--faucet` tops it up) and every
+change output returns to it, so nothing this run holds sits in a classical output.
+
 Everything this run creates uses a unique name prefix (default liveYYYYmmddHHMM): locks in
 locks/, SHRINCS keys in the main keystore, co-signer keystores in keys/<prefix>-cosigner-*.json.
 A summary with every txid and explorer link is written to locks/<prefix>.live-summary.json.
@@ -96,20 +99,26 @@ def in_node(txid):
 
 # ---------------------------------------------------------------------------
 def preflight(args):
+    """Node reachable, P2MR wallet present and funded (all coins live in P2MR; the faucet pays it directly)."""
     height = NODE.block_height()
-    bal = NODE.wallet_call("getbalances")["mine"]
-    trusted = int(bal["trusted"] * 100_000_000)
-    need = args.sats * 7 + 50_000  # seven funded locks, plus wallet fees
-    say(f"node height {height}; wallet {CFG.wallet}: {trusted} sats trusted; this run needs about {need}")
-    if trusted < need:
-        if not args.faucet:
-            raise LiveError("not enough coins: rerun with --faucet, or `./stx faucet --sats 100000000` and wait a block")
+    if not os.path.exists(os.path.join(CFG.locks_dir, f"{CFG.p2mr_wallet}.json")):
+        if not args.broadcast:
+            raise LiveError("no P2MR wallet yet: run `./stx wallet init` first")
+        stx("wallet", "init")
+    bal = stx("wallet", "balance")
+    have = int(bal["balance"].split()[0])
+    need = args.sats * 7 + 50_000  # seven funded locks, plus fees
+    say(f"node height {height}; P2MR wallet {bal['address']}: {have} sats; this run needs about {need}")
+    if have < need:
+        if not args.faucet or not args.broadcast:
+            raise LiveError("not enough coins in the P2MR wallet: rerun with --faucet, or `./stx faucet`")
         res = stx("faucet", "--sats", 100_000_000)
-        record("faucet claim", res)
-        addr = res["address"]
-        tx = NODE.getrawtransaction(res["txid"]) if in_node(res["txid"]) else None
-        vout = next((o["n"] for o in tx["vout"] if o["scriptPubKey"].get("address") == addr), 0) if tx else 0
-        wait_confirmations(res["txid"], vout, 1, args.timeout)
+        record("faucet claim (into the P2MR wallet)", res)
+        deadline = time.time() + args.timeout
+        while not in_node(res["txid"]):  # spendable once our node has it (unconfirmed is fine)
+            if time.time() > deadline:
+                raise LiveError("faucet transaction never reached the node")
+            time.sleep(5)
     return height
 
 
@@ -218,7 +227,7 @@ def main():
     args = ap.parse_args()
     p = args.prefix
 
-    height = preflight(args) if args.broadcast else NODE.block_height()
+    height = preflight(args)
     if not args.broadcast:
         say(f"preflight ok (height {height}). Dry plan for prefix {p}:")
         for line in __doc__.split("Steps:")[1].split("Everything")[0].strip().splitlines():

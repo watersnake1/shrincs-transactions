@@ -1,12 +1,12 @@
-"""The funder wallet: an ordinary bitcoind descriptor wallet that receives faucet coins and funds locks.
+"""Wallet setup: bitcoind's descriptor wallet (made with bitcoin-wallet) plus the P2MR wallet.
 
-bitcoind's wallet can pay to P2MR (tb1z) addresses but cannot hold SHRINCS keys or sign
-P2MR spends; those live in the SHRINCS keystore instead."""
+bitcoind's wallet can pay to P2MR (tb1z) addresses but cannot hold SHRINCS keys or sign P2MR
+spends, and its own outputs are classical (tb1p/tb1q). So coins live in the P2MR wallet
+(pqwallet.py); bitcoind's wallet is only a bridge whose coins are swept into P2MR."""
 import datetime
 import os
 import subprocess
 
-from .keystore import atomic_write_json  # noqa: F401  (same folder conventions)
 from .node import NodeError
 
 
@@ -38,7 +38,29 @@ def keys_file(cfg):
     return os.path.join(cfg.keys_dir, "wallet-keys.txt")
 
 
-def init(ctx):
+def init(ctx, hybrid=False, recovery_blocks=None, fee_rate=1.0):
+    """Create/load bitcoind's wallet, create the P2MR wallet, and sweep any classical coins into it."""
+    from . import pqwallet
+    from .locks import common
+    node_res = node_init(ctx)
+    lock, made = pqwallet.init(ctx, hybrid=hybrid, recovery_blocks=recovery_blocks or common.DEFAULT_RECOVERY_BLOCKS)
+    sweep = pqwallet.sweep_node_wallet(ctx, fee_rate)
+    return {
+        "title": "wallets ready: coins are kept in the P2MR wallet",
+        "p2mr_wallet": f"{lock.address} ({'new' if made else 'existing'}: {lock.path})",
+        "p2mr_leaves": {n: f"{v['role']}: {v['asm']}" for n, v in lock.data["leaves"].items()},
+        "bitcoind_wallet": f"{ctx.cfg.wallet} ({'created' if node_res['created'] else 'existing'}; "
+                           "a bridge only: its coins are swept into P2MR)",
+        "keys_file": node_res["keys_file"],
+        "keystore": f"{ctx.cfg.keystore} (SHRINCS keys of the P2MR wallet and all locks)",
+        "sweep": f"{sweep['amount']} moved in {sweep['txid']}" if sweep.get("txid") else sweep["title"],
+        "links": {"p2mr_wallet": ctx.cfg.address_url(lock.address)},
+        "next": ["stx faucet   (pays the P2MR wallet directly)", "stx wallet balance"],
+    }
+
+
+def node_init(ctx):
+    """Create (with bitcoin-wallet) and load bitcoind's descriptor wallet; dump its keys to keys/wallet-keys.txt."""
     cfg, node = ctx.cfg, ctx.node
     created = loaded = False
     existing = [w["name"] for w in node.call("listwalletdir")["wallets"]]
@@ -49,44 +71,31 @@ def init(ctx):
     if cfg.wallet not in node.call("listwallets"):
         node.call("loadwallet", f"filename={cfg.wallet}", "load_on_startup=true", named=True)
         loaded = True
-    address = node.new_wallet_address("bech32m")
     path = dump_keys(ctx)
-    return {
-        "title": f"funder wallet {cfg.wallet}",
-        "created": created,
-        "loaded": loaded,
-        "receive_address": address,
-        "keys_file": f"{path} (private descriptors, mode 600, gitignored)",
-        "keystore": f"{cfg.keystore} (SHRINCS keys; created by `key new` or the lock commands)",
-        "links": {"address": cfg.address_url(address)},
-        "next": [f"stx faucet --address {address}   (or just: stx faucet)"],
-    }
+    return {"created": created, "loaded": loaded, "keys_file": f"{path} (private descriptors, mode 600, gitignored)"}
 
 
 def dump_keys(ctx):
-    """Write the wallet's private descriptors to keys/wallet-keys.txt (gitignored, mode 600)."""
+    """Write bitcoind wallet's private descriptors to keys/wallet-keys.txt (gitignored, mode 600)."""
     cfg = ctx.cfg
     descs = ctx.node.wallet_call("listdescriptors", "true")
     os.makedirs(cfg.keys_dir, mode=0o700, exist_ok=True)
     path = keys_file(cfg)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        f.write(f"# SHRINCSnet funder wallet '{cfg.wallet}' - PRIVATE KEYS, never commit or share\n")
+        f.write(f"# SHRINCSnet bitcoind wallet '{cfg.wallet}' - PRIVATE KEYS, never commit or share\n")
         f.write(f"# dumped {datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')} "
                 f"with `bitcoin-cli -signet -rpcwallet={cfg.wallet} listdescriptors true`\n")
-        f.write(f"# restore: createwallet + importdescriptors with these descriptors\n\n")
+        f.write("# restore: createwallet + importdescriptors with these descriptors\n")
+        f.write("# This wallet only bridges classical coins into the P2MR wallet (stx wallet sweep).\n\n")
         for d in descs["descriptors"]:
             f.write(f"{d['desc']}\n")
-        f.write("\n# SHRINCS keys are not here: see the keystore file (SHRINCSNET_KEYSTORE).\n")
+        f.write("\n# SHRINCS keys (P2MR wallet, locks) are not here: see the keystore file (SHRINCSNET_KEYSTORE).\n")
     return path
 
 
-def balance(ctx):
-    b = ctx.node.wallet_call("getbalances")["mine"]
-    return {"title": f"funder wallet {ctx.cfg.wallet}", "trusted": f"{b['trusted']:.8f}",
-            "untrusted_pending": f"{b['untrusted_pending']:.8f}", "immature": f"{b['immature']:.8f}"}
-
-
 def address(ctx):
-    a = ctx.node.new_wallet_address("bech32m")
-    return {"title": "funder wallet address", "address": a, "links": {"address": ctx.cfg.address_url(a)}}
+    from .locks import common
+    lock = common.wallet_lock(ctx)
+    return {"title": "P2MR wallet address", "address": lock.address,
+            "links": {"address": ctx.cfg.address_url(lock.address)}}

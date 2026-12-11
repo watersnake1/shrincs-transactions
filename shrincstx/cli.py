@@ -4,11 +4,12 @@ import importlib
 import os
 import sys
 
-from . import config, faucet, report, wallet
+from . import config, faucet, pqwallet, report, wallet
 from .esplora import EsploraError
 from .faucet import FaucetError
 from .keystore import KeystoreError
-from .locks.common import Ctx, Lock, LockError, fund, status
+from .locks import common
+from .locks.common import Ctx, Lock, LockError, status
 from .node import NodeError
 
 # Each lock type module exposes register(subparsers); missing modules are skipped.
@@ -19,10 +20,16 @@ def _cmd_faucet(ctx, a):
     if a.info:
         i = faucet.info(ctx.cfg)
         return {"title": "faucet", **{k: v for k, v in i.items() if not isinstance(v, (list, dict))}}
-    addr = a.address or ctx.node.new_wallet_address("bech32m")
+    # Faucet coins go straight into a P2MR output: the P2MR wallet by default, or any tb1z lock.
+    w = common.wallet_lock(ctx)
+    addr = a.address or w.address
+    common.require_p2mr(ctx.node.address_spk(addr), "the faucet --address")
     res = faucet.claim(ctx.cfg, addr, a.sats)
+    lk = w if addr == w.address else next((lk for lk in _all_locks(ctx) if lk.address == addr), None)
+    if lk is not None:
+        pqwallet.record_incoming(ctx, res["txid"], "faucet", lk)  # so the coin is spendable at once
     return {
-        "title": "faucet claim",
+        "title": "faucet claim (into a P2MR output)",
         "address": addr,
         "sats": a.sats or "default (10,000,000)",
         "proof_of_work": f"{res['bits']} bits, nonce {res['nonce']}",
@@ -47,17 +54,38 @@ def _cmd_key(ctx, a):
     return {"title": f"keys in {ks.path}", "keys": rows or "none"}
 
 
-def _cmd_locks(ctx, a):
-    rows = {}
+def _all_locks(ctx):
+    out = []
     if os.path.isdir(ctx.cfg.locks_dir):
         for fn in sorted(os.listdir(ctx.cfg.locks_dir)):
             if fn.endswith(".json") and not fn.endswith((".request.json", ".attest.json", ".sig.json")):
                 try:
-                    lk = Lock.load(ctx.cfg, os.path.join(ctx.cfg.locks_dir, fn))
-                    rows[lk.name] = f"{lk.type:9} {lk.address}"
+                    out.append(Lock.load(ctx.cfg, os.path.join(ctx.cfg.locks_dir, fn)))
                 except (LockError, KeyError, ValueError):
                     pass
+    return out
+
+
+def _cmd_locks(ctx, a):
+    rows = {lk.name: f"{lk.type:11} {lk.address}" for lk in _all_locks(ctx)}
     return {"title": f"locks in {ctx.cfg.locks_dir}", "locks": rows or "none"}
+
+
+def _cmd_wallet(ctx, a):
+    c = a.wallet_cmd
+    if c == "init":
+        return wallet.init(ctx, hybrid=a.hybrid, recovery_blocks=a.recovery_blocks, fee_rate=a.fee_rate)
+    if c == "address":
+        return wallet.address(ctx)
+    if c == "balance":
+        return pqwallet.balance(ctx)
+    if c == "sweep":
+        return pqwallet.sweep_node_wallet(ctx, a.fee_rate)
+    if c == "send":
+        return pqwallet.send(ctx, a.to, a.op_return_text, a.fee_rate)
+    if c == "recover":
+        return pqwallet.recover(ctx, a.to, a.fee_rate, a.outpoint)
+    return {"title": "keys dumped", "file": wallet.dump_keys(ctx)}
 
 
 def build_parser():
@@ -69,17 +97,29 @@ def build_parser():
     p.add_argument("--broadcast-via", choices=["node", "esplora"], help="default: SHRINCSNET_BROADCAST or node")
     sub = p.add_subparsers(dest="command", required=True)
 
-    w = sub.add_parser("wallet", help="the bitcoind funder wallet")
+    w = sub.add_parser("wallet", help="the P2MR wallet that keeps your coins (and the bitcoind bridge wallet)")
     wsub = w.add_subparsers(dest="wallet_cmd", required=True)
-    wsub.add_parser("init", help="create/load the funder wallet and dump its keys to keys/wallet-keys.txt")
-    wsub.add_parser("address", help="a new receive address")
-    wsub.add_parser("balance")
-    wsub.add_parser("dump-keys", help="rewrite keys/wallet-keys.txt")
-    w.set_defaults(func=lambda ctx, a: {"init": wallet.init, "address": wallet.address, "balance": wallet.balance,
-                                        "dump-keys": lambda c: {"title": "keys dumped", "file": wallet.dump_keys(c)}}[a.wallet_cmd](ctx))
+    wi = wsub.add_parser("init", help="create the P2MR wallet and bitcoind's wallet; sweep classical coins into P2MR")
+    wi.add_argument("--hybrid", action="store_true", help="hybrid wallet keys (type 0x07: secp256k1 + P-521 + SHRINCS)")
+    wi.add_argument("--recovery-blocks", type=int, help=f"leaf B delay (default {common.DEFAULT_RECOVERY_BLOCKS})")
+    wi.add_argument("--fee-rate", type=float, default=1.0, help="sat/vB for the sweep (default 1)")
+    wsub.add_parser("address", help="the P2MR wallet's address (tb1z…)")
+    wsub.add_parser("balance", help="P2MR wallet coins, and any classical coins left in bitcoind's wallet")
+    ws = wsub.add_parser("sweep", help="move all of bitcoind wallet's (classical) coins into the P2MR wallet")
+    ws.add_argument("--fee-rate", type=float, default=1.0, help="sat/vB (default 1)")
+    wse = wsub.add_parser("send", help="pay from the P2MR wallet (change returns to it)")
+    wse.add_argument("--to", action="append", required=True, metavar="ADDR:SATS")
+    wse.add_argument("--op-return-text")
+    wse.add_argument("--fee-rate", type=float, default=1.0, help="sat/vB (default 1)")
+    wr = wsub.add_parser("recover", help="leaf B: the backup key moves a matured coin to another P2MR address")
+    wr.add_argument("--to", action="append", required=True, metavar="TB1Z_ADDR[:SATS]")
+    wr.add_argument("--fee-rate", type=float, default=1.0, help="sat/vB (default 1)")
+    wr.add_argument("--outpoint", metavar="TXID:N")
+    wsub.add_parser("dump-keys", help="rewrite keys/wallet-keys.txt (bitcoind wallet descriptors)")
+    w.set_defaults(func=_cmd_wallet)
 
-    f = sub.add_parser("faucet", help="claim test coins (solves the faucet's proof of work)")
-    f.add_argument("--address", help="default: a new funder wallet address")
+    f = sub.add_parser("faucet", help="claim test coins into a P2MR output (solves the faucet's proof of work)")
+    f.add_argument("--address", help="a tb1z address (default: the P2MR wallet)")
     f.add_argument("--sats", type=int, help="10,000..100,000,000 (default 10,000,000)")
     f.add_argument("--info", action="store_true", help="show faucet limits and balance")
     f.set_defaults(func=_cmd_faucet)
@@ -94,11 +134,11 @@ def build_parser():
     ksub.add_parser("list")
     k.set_defaults(func=_cmd_key)
 
-    fu = sub.add_parser("fund", help="pay to a lock's address from the funder wallet")
+    fu = sub.add_parser("fund", help="pay to a lock's address from the P2MR wallet (change stays in P2MR)")
     fu.add_argument("lock")
     fu.add_argument("--sats", type=int, required=True)
     fu.add_argument("--fee-rate", type=float, default=1.0, help="sat/vB (default 1)")
-    fu.set_defaults(func=lambda ctx, a: fund(ctx, Lock.load(ctx.cfg, a.lock), a.sats, a.fee_rate))
+    fu.set_defaults(func=lambda ctx, a: pqwallet.fund(ctx, Lock.load(ctx.cfg, a.lock), a.sats, a.fee_rate))
 
     st = sub.add_parser("status", help="a lock's scripts, coins and spends")
     st.add_argument("lock")

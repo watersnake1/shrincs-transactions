@@ -173,7 +173,8 @@ class TestRobustness(unittest.TestCase):
         pay = common.Payment(b"\x51\x20" + b"\x01" * 32, 1000, "pay")
         target = common.remainder_target(self.ctx, [pay])
         self.assertIsNotNone(target)
-        self.assertIn("funder wallet", target.label)
+        self.assertIn("P2MR wallet", target.label)
+        self.assertTrue(common.is_p2mr_spk(target.spk))  # leftovers stay in a quantum-safe output
         self.assertIsNone(common.remainder_target(self.ctx, [common.Payment(b"x", None, "bare")]))
 
     def test_counter_moved_refuses_without_reserving(self):

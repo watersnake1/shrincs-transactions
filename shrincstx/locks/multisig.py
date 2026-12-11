@@ -788,7 +788,7 @@ def register(sub):
 
     p = ms.add_parser("prepare", help="build the unsigned spend and write NAME.request.json for the co-signers")
     p.add_argument("name")
-    p.add_argument("--to", action="append", metavar="ADDR[:SATS]", help="default: sweep to the funder wallet")
+    p.add_argument("--to", action="append", metavar="ADDR[:SATS]", help="default: the rest goes to the P2MR wallet")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--fee-rate", type=float, default=1.0, help="sat/vB (default 1)")
     g.add_argument("--fee", type=int, help="absolute fee in sats")
