@@ -14,8 +14,8 @@ The three transaction types are ported from the `pytools/` folder of
 | Type | PQSB tool | What it does |
 |---|---|---|
 | `pwlock` | `pwlock.py` | Coins locked to a password (SHA-256 preimage). The password can be required alone or together with a key. |
-| `attest` | `pqsb_attest.py` | A vault that publishes signed statements in an `OP_RETURN`. Each statement can name the next vault, forming a rotating identity. |
-| `multisig` | `pqsb_multisig.py` | A holder plus k of n co-signers, with a prepare → cosign → finalize flow and co-signer policies. |
+| `attest` | `pqsb_attest.py` | A vault that publishes signed statements in an `OP_RETURN`. Each statement can name the next vault, forming a rotating identity. Optionally hybrid keys (§10). |
+| `multisig` | `pqsb_multisig.py` | A holder plus k of n co-signers, with a prepare → cosign → finalize flow and co-signer policies. Optionally hybrid keys (§10). |
 
 > Test coins only. The SHRINCSnet consensus code is unreviewed and its rules may change.
 > Keys are stored as plaintext JSON. Do not use any of this with real bitcoin.
@@ -412,7 +412,54 @@ higher than requested.
 
 ---
 
-## 10. Transactions broadcast during development
+## 10. Hybrid keys: SHRINCS + P-521 + secp256k1 (key type 0x07)
+
+`attest` and `multisig` can also use **hybrid keys**, which are SHRINCSnet's PQC key type `0x07`.
+A hybrid signature is valid only if three signatures verify: a post-quantum one (SHRINCS) and two
+classical ones (P-521 and secp256k1). The coin therefore stays safe as long as *any one* of the
+three schemes holds: SHRINCS against a quantum computer, and the classical schemes against an
+unexpected flaw in the new hash-based scheme.
+
+```
+key (147 B):        07 || SHRINCS key (48) || P-521 x-only key (66) || secp256k1 x-only key (32)
+signature (745 B+): BIP340(m)[64] || P521Schnorr(m || secp_sig)[132] || SHRINCS(m || secp_sig || p521_sig) || 0x01
+                    m = BIP 342 signature hash with key_version = 0x07
+```
+
+**Signature order.** The signatures go weakest first, and each part signs the signature hash
+followed by every part before it. Nobody can swap out a weaker signature without the stronger
+keys.
+
+**Counters.** The SHRINCS part uses the key's one-time counters exactly like a plain SHRINCS key.
+
+**Sizes.** A hybrid signature is 196 B larger than a plain SHRINCS one: 745 B at counter 0, and
+5,974 B when stateless. That still fits the 6,000 B stack-item limit.
+
+**Tripwire.** Leaf 0xc2 is not affected by the Tripwire, so hybrid keys keep working even if
+P-521 is declared broken.
+
+**Commands:**
+
+```bash
+./stx attest new myid --hybrid                                   # vault and recovery keys are hybrid
+./stx multisig keygen dave --hybrid --keystore keys/cosigner-dave.json
+./stx multisig new vault --cosigner locks/dave.pub.json --cosigner locks/bob.pub.json ... \
+                         --threshold 2 --holder-hybrid           # SHRINCS and hybrid keys can be mixed
+```
+
+Everything else works unchanged:
+
+- `verify` checks hybrid signatures;
+- `cosign` and `finalize` compute each key's signature hash with that key's own type byte;
+- fees account for the larger signatures.
+
+**Checked against bitcoin-dev.** `tests/test_hybrid.py` checks the signature hash and the hybrid
+verifier against bitcoin-dev's consensus test vectors for 0x07 keys
+(`tests/data/p2mr_hybrid_secp256k1_vectors.json`).
+
+---
+
+## 11. Transactions broadcast during development
 
 All of these were accepted by the SHRINCSnet node and broadcast.
 
@@ -427,15 +474,17 @@ All of these were accepted by the SHRINCSnet node and broadcast.
 | pwlock owner recovery (CSV 2 blocks) | B | [e970ff4b…9f71](https://mempool.shrincsnet.com/tx/e970ff4b95ecb647fd910ef5353df1a96baf43b8e94fa1651d7767704c569f71) |
 | attest #3 (kind 4: next vault by P2MR program) | A | [46c555db…9510](https://mempool.shrincsnet.com/tx/46c555db9ce333bb00e63c54766e955c4a7df49d1018502b79a2d3a95c7e9510) |
 | multisig recovery (bob + carol, no holder, CSV 2 blocks) | B | [af4477ec…4e42](https://mempool.shrincsnet.com/tx/af4477ec4075ae0e2523fc489e33cd2c7bf51d31c89991d255adce9cff904e42) |
+| attest with a hybrid vault key (745 B secp256k1 + P-521 + SHRINCS signature) | A | [455b2847…57e4](https://mempool.shrincsnet.com/tx/455b28470f0955b2e7eefff757eb2d18a5a258ca47ba3629a1be33be9bdf57e4) |
+| multisig, hybrid holder + hybrid dave + SHRINCS bob (mixed key types) | A | [e2ec0512…35d7](https://mempool.shrincsnet.com/tx/e2ec0512cbeb8fbdd20af6fd7a51db9dc201a9b4db150e7d5f380af2b43335d7) |
 
 `stx attest verify` passed on attestations #1, #2 and #3, and `stx multisig verify` passed on both multisig
 spends. Both commands exit with status 1 on a wrong `--expect-vault` or a non-matching transaction.
-To repeat all of this in one run, use `python3 tests/live_signet.py --broadcast` (see section 11).
+To repeat all of this in one run, use `python3 tests/live_signet.py --broadcast` (see section 12).
 
-## 11. Tests
+## 12. Tests
 
 ```bash
-python3 -m unittest discover tests        # 61 tests, offline, ~50 s
+python3 -m unittest discover tests        # 68 tests, offline, ~1 min
 ```
 
 The tests use a fake node and explorer (`tests/fakes.py`), so they run with no node and no
@@ -451,7 +500,7 @@ network. They cover:
   CHECKSIG/CHECKSIGVERIFY/CHECKSIGADD/NUMEQUAL/CSV proves the order is right.
 - **Multisig refusals:** stale, foreign and too-few signatures, and policy.
 
-The fakes cannot test consensus itself. That is covered by the live transactions in section 10,
+The fakes cannot test consensus itself. That is covered by the live transactions in section 11,
 each accepted by the real node's `testmempoolaccept` first.
 
 `tests/live_signet.py` repeats every live step end to end through the CLI, with a unique name prefix.
@@ -463,7 +512,7 @@ python3 tests/live_signet.py --broadcast [--faucet]  # the real run (~10 min wit
 python3 tests/live_signet.py --broadcast --skip-recovery
 ```
 
-## 12. Troubleshooting
+## 13. Troubleshooting
 
 | Message | Meaning and fix |
 |---|---|
@@ -474,7 +523,7 @@ python3 tests/live_signet.py --broadcast --skip-recovery
 | Explorer timeouts | The UTXO lookup falls back to the lock's recorded fundings and the node, and broadcasting uses the node by default. |
 | `remainder … below dust` | The coin is too small for the outputs and fee. |
 
-## 13. Layout
+## 14. Layout
 
 ```
 stx                         wrapper for python3 -m shrincstx
@@ -494,7 +543,7 @@ scripts/vendor_test_framework.sh
 tests/
 ```
 
-## 14. References
+## 15. References
 
 - SHRINCSnet documentation: <https://shrincsnet.com/llms-full.txt>
 - P2MR / PQC specification: <https://github.com/shrincsnet/bitcoin-dev/blob/26-12-08-p2mr-shrincs-p521/doc/p2mr-pqc.md>
