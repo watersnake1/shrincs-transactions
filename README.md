@@ -112,14 +112,28 @@ before the command:
 
 ## 4. Setup
 
-### 4.1 The funder wallet (bitcoin-wallet)
+### 4.1 Wallets: every coin lives in a P2MR output
 
-bitcoind's wallet can **pay to** P2MR addresses but cannot hold SHRINCS keys or sign P2MR
-spends. So there are two stores of keys:
+**This tool never holds coins in a classical output.** Here is where coins go:
 
-- **Funder wallet:** an ordinary descriptor wallet, created with `bitcoin-wallet`. It receives
-  faucet coins, funds the locks, and receives what the locks pay out.
-- **SHRINCS keystore** (`keys/shrincs-keystore.json`): every post-quantum key and its counter.
+- **Kept coins** sit in the **P2MR wallet** (`locks/wallet.json`). It is a two-leaf P2MR lock
+  whose keys are in the SHRINCS keystore:
+
+  ```
+  leaf A:  <wallet key> OP_CHECKSIG                                      everyday spends
+  leaf B:  <576> OP_CHECKSEQUENCEVERIFY OP_DROP <backup key> OP_CHECKSIG recovery with a separate key
+  ```
+- **Faucet claims** pay the P2MR wallet directly.
+- **Funding a lock** with `stx fund` spends from the P2MR wallet.
+- **Change and leftovers:** every change or leftover output of every command returns to the P2MR
+  wallet. That covers wallet payments, lock spends, attest recoveries and multisig payouts.
+  Attest change goes back to its own vault, which is also P2MR.
+- **Payments to others** (`--to`) can go to any address. Only coins this tool keeps custody of
+  must stay in P2MR.
+
+**bitcoind's wallet is a bridge.** It is created with `bitcoin-wallet` as you asked, but its own
+outputs are classical (tb1p/tb1q), and it can **pay to** P2MR addresses but cannot sign for them.
+So the tool only ever *sweeps* it into P2MR, using `sendall`, which leaves no change output.
 
 ```bash
 ./stx wallet init
@@ -130,11 +144,13 @@ This does the following:
 1. Runs `bitcoin-wallet -signet -signetchallenge=… -wallet=shrincsnet-funder create`.
    The challenge matters: the wallet file records the network magic derived from it, and
    bitcoind refuses a wallet made for the default signet.
-2. Loads the wallet in bitcoind.
-3. Writes its private descriptors to **`keys/wallet-keys.txt`** with mode 600.
-4. Prints a receive address.
+2. Loads the wallet in bitcoind and writes its private descriptors to
+   **`keys/wallet-keys.txt`** with mode 600.
+3. Creates the P2MR wallet. Its keys are `wallet-main` and `wallet-backup` in the keystore; add
+   `--hybrid` to make them type 0x07.
+4. Sweeps any coins in bitcoind's wallet into the P2MR wallet.
 
-The manual equivalent:
+The manual equivalent of steps 1–2:
 
 ```bash
 B=shrincsnet-bitcoin-d8b7845-x86_64-linux-gnu/bin
@@ -144,7 +160,24 @@ $B/bitcoin-cli -signet loadwallet shrincsnet-funder
 $B/bitcoin-cli -signet -rpcwallet=shrincsnet-funder listdescriptors true > keys/wallet-keys.txt
 ```
 
-Other wallet commands: `./stx wallet balance`, `./stx wallet address`, `./stx wallet dump-keys`.
+Wallet commands:
+
+```bash
+./stx wallet balance                 # P2MR coins; warns if bitcoind's wallet holds classical coins
+./stx wallet address                 # the P2MR wallet's tb1z address
+./stx wallet sweep                   # bitcoind wallet -> P2MR wallet (confirmed coins, no change output)
+./stx wallet send --to ADDR:SATS [--op-return-text T]   # pay from P2MR; change returns to it
+./stx wallet recover --to tb1z...    # leaf B: backup key, after 576 blocks, to another P2MR address
+./stx wallet dump-keys               # rewrite keys/wallet-keys.txt
+```
+
+**Spending from the P2MR wallet:**
+
+- Coins are chosen largest first, so most payments spend one coin.
+- Each input uses one of the wallet key's 65 stateful SHRINCS counters. After those run out, the
+  key signs statelessly (5.8 kB per input).
+- Bigger payments combine coins: one input per coin, each signed with its own counter, and each
+  signature committing to every spent output.
 
 ### 4.2 Coins from the faucet
 
@@ -159,11 +192,14 @@ The faucet works in three steps:
 `./stx faucet` does all three:
 
 ```bash
-./stx faucet                         # to a new funder-wallet address, 0.1 sBTC
+./stx faucet                         # straight into the P2MR wallet, 0.1 sBTC
 ./stx faucet --sats 100000000        # up to 1 sBTC per claim
-./stx faucet --address tb1z...       # or straight to any address, including a lock
+./stx faucet --address tb1z...       # or straight into a lock (only tb1z P2MR addresses are accepted)
 ./stx faucet --info                  # faucet balance and limits
 ```
+
+A claim is recorded in the P2MR wallet at once, so it can be spent as soon as your node has seen
+the transaction. It does not need to confirm first.
 
 Limits: one claim per 15 minutes per IP and per address, and at most 5 sBTC per day per IP.
 Coins confirm in the next block, which takes about 150 s.
@@ -172,11 +208,13 @@ Coins confirm in the next block, which takes about 150 s.
 
 `.gitignore` excludes `keys/`, `locks/`, `.env` and the binaries. `keys/` holds:
 
-- `wallet-keys.txt`: the funder wallet's descriptors;
-- `shrincs-keystore.json`: SHRINCS seeds, counters and random lock passwords;
+- `wallet-keys.txt`: bitcoind wallet's descriptors (the bridge);
+- `shrincs-keystore.json`: SHRINCS seeds, counters and random lock passwords, including the P2MR
+  wallet's keys;
 - `cosigner-*.json`: keystores for simulated co-signers.
 
-`locks/` holds the public lock descriptions, signing requests and signature files.
+`locks/` holds the public lock descriptions (including `wallet.json`, the P2MR wallet), signing
+requests and signature files.
 
 ## 5. SHRINCS keys and counters (read this)
 
@@ -206,7 +244,7 @@ Each lock's keys are created automatically with names like `NAME-owner`, `NAME-v
 ```bash
 ./stx locks                      # list lock files
 ./stx status NAME                # scripts, unspent coins (via the explorer), spends
-./stx fund NAME --sats 200000    # pay to the lock from the funder wallet (default 1 sat/vB)
+./stx fund NAME --sats 200000    # pay to the lock from the P2MR wallet; change stays in P2MR
 ```
 
 Every spend works the same way:
@@ -217,15 +255,16 @@ Every spend works the same way:
 3. Build the transaction:
    - version 2;
    - `nSequence` is `0xfffffffd` for leaf A, or the CSV value for leaf B;
-   - outputs are `--to` payments first, then the remainder (by default to a new funder-wallet
-     address), then any `OP_RETURN`.
+   - outputs are `--to` payments first, then the remainder (by default to the P2MR wallet), then
+     any `OP_RETURN`.
 4. Sign: compute the BIP 342 signature hash (`key_version` 0x01, `SIGHASH_ALL`), sign it with
    SHRINCS, and verify the signature locally.
 5. Check that the control block hashes up to the lock's Merkle root.
 6. Run the node's `testmempoolaccept`. Nothing is broadcast unless the node accepts it.
 7. Broadcast, record the spend in the lock file, and print a report.
 
-A report looks like this (from the live signed pwlock run):
+A report looks like this. It is from an early live run, before leftovers went to the P2MR wallet,
+so the output it labels `funder wallet` would now be the P2MR wallet:
 
 ```
 == pwlock pw-sig: spend with the password (sig)
@@ -476,6 +515,13 @@ All of these were accepted by the SHRINCSnet node and broadcast.
 | multisig recovery (bob + carol, no holder, CSV 2 blocks) | B | [af4477ec…4e42](https://mempool.shrincsnet.com/tx/af4477ec4075ae0e2523fc489e33cd2c7bf51d31c89991d255adce9cff904e42) |
 | attest with a hybrid vault key (745 B secp256k1 + P-521 + SHRINCS signature) | A | [455b2847…57e4](https://mempool.shrincsnet.com/tx/455b28470f0955b2e7eefff757eb2d18a5a258ca47ba3629a1be33be9bdf57e4) |
 | multisig, hybrid holder + hybrid dave + SHRINCS bob (mixed key types) | A | [e2ec0512…35d7](https://mempool.shrincsnet.com/tx/e2ec0512cbeb8fbdd20af6fd7a51db9dc201a9b4db150e7d5f380af2b43335d7) |
+| sweep of bitcoind's classical coins into the P2MR wallet (`wallet init`) | – | [8f264634…23cb](https://mempool.shrincsnet.com/tx/8f264634b0b5a8b79f9701caed5e4bb2e141082741517079009b34d5f1e023cb) |
+| faucet claim paid straight into the P2MR wallet | – | [d8fca5c3…4661](https://mempool.shrincsnet.com/tx/d8fca5c37c3a274e897c02330ccbb36845ef3b4d6261e81fa699dc5d71374661) |
+| `stx fund` from the P2MR wallet, change back to it | A (wallet) | [c06d5497…39ad](https://mempool.shrincsnet.com/tx/c06d54971941bddc3246ea67e33a12f437d4a652d22f06b2783d0e3343a739ad) |
+| pwlock spend: payment to tb1p, change to the P2MR wallet | A | [6b3f5785…ba95](https://mempool.shrincsnet.com/tx/6b3f57855d23985d66baf2812cdecaa8dd04cff268360b943403d27aad68ba95) |
+| `stx fund` combining two P2MR wallet coins (counters 1 and 2) | A (wallet) | [9b705bb9…d97c](https://mempool.shrincsnet.com/tx/9b705bb95d4c525570c061a044a537aa9c0aac892bb1b670f951f8c8edbbd97c) |
+| pwlock spend, everything back to the P2MR wallet | A | [dd1bf941…2143](https://mempool.shrincsnet.com/tx/dd1bf941256601ada95b355acc1d177dbdb67dbe62bf0f9eefebcdaa86de2143) |
+| `wallet sweep` of stray classical coins (a payment to a bitcoind address) into P2MR | – | [69ea9f31…2d55](https://mempool.shrincsnet.com/tx/69ea9f31685836617e29c37aa7f99205f1b117937aaea026401cc0e4bd5f2d55) |
 
 `stx attest verify` passed on attestations #1, #2 and #3, and `stx multisig verify` passed on both multisig
 spends. Both commands exit with status 1 on a wrong `--expect-vault` or a non-matching transaction.
@@ -484,7 +530,7 @@ To repeat all of this in one run, use `python3 tests/live_signet.py --broadcast`
 ## 12. Tests
 
 ```bash
-python3 -m unittest discover tests        # 68 tests, offline, ~1 min
+python3 -m unittest discover tests        # 76 tests, offline, ~70 s
 ```
 
 The tests use a fake node and explorer (`tests/fakes.py`), so they run with no node and no
@@ -522,6 +568,9 @@ python3 tests/live_signet.py --broadcast --skip-recovery
 | `Wallet file verification failed … not in recognized format` | The wallet was made by `bitcoin-wallet` without `-signetchallenge`. Use `stx wallet init`. |
 | Explorer timeouts | The UTXO lookup falls back to the lock's recorded fundings and the node, and broadcasting uses the node by default. |
 | `remainder … below dust` | The coin is too small for the outputs and fee. |
+| `no P2MR wallet yet` | Run `stx wallet init`. Coins are only ever kept in the P2MR wallet. |
+| `… must be a P2MR (tb1z…) address` | Change, faucet claims and recovery must stay in quantum-safe outputs. Payments to others (`--to`) can go anywhere. |
+| `bitcoind's wallet holds coins in classical outputs` | Something paid a bitcoind-wallet address. Run `stx wallet sweep` once the coins confirm. |
 
 ## 14. Layout
 
@@ -533,7 +582,9 @@ shrincstx/
   keystore.py               SHRINCS keys and durable one-time counters
   p2mr.py                   trees, tb1z addresses, control blocks, sighash, local checks, disassembler
   node.py / esplora.py      bitcoin-cli wrapper / explorer REST client
-  faucet.py / wallet.py     faucet proof of work and claim / bitcoind funder wallet
+  faucet.py                 faucet proof of work and claim
+  pqwallet.py               the P2MR wallet: coins, multi-input payments, funding, sweep, recovery
+  wallet.py                 wallet setup (bitcoin-wallet bridge wallet + P2MR wallet)
   envelope.py               PQAT v2
   report.py                 human and JSON output
   locks/common.py           lock files, coin lookup, outputs, fees, sign-check-broadcast

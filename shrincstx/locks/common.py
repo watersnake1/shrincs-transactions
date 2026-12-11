@@ -267,7 +267,7 @@ def is_p2mr_spk(spk):
 def require_p2mr(spk, what):
     """Refuse a non-P2MR destination for coins we keep custody of (change), since only P2MR is quantum-safe here."""
     if not is_p2mr_spk(spk):
-        raise LockError(f"{what} must be a P2MR (tb1z…) address: change stays in quantum-safe outputs")
+        raise LockError(f"{what} must be a P2MR (tb1z…) address: coins this tool holds stay in quantum-safe outputs")
 
 
 # ---------------------------------------------------------------------------
