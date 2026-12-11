@@ -21,7 +21,8 @@ from .config import HRP
 
 __all__ = [
     "LEAF_VERSION_PQC", "SIGHASH_ALL", "KEY_TYPE_SHRINCS", "build_tree", "address_of", "program_of_address",
-    "control_block", "leaf_sighash", "sign_leaf", "verify_leaf_sig", "verify_control_block", "disasm",
+    "control_block", "leaf_sighash", "sign_leaf", "verify_leaf_sig", "verify_input_sig", "key_version_of",
+    "verify_control_block", "disasm",
 ]
 
 
@@ -68,12 +69,24 @@ def sign_leaf(keystore, key_id, tx, spent_outputs, input_index, leaf, *, statele
     """Sign input `input_index` through `leaf` with a keystore SHRINCS key.
 
     Returns (signature || SIGHASH_ALL, counter or None). The hash type byte is mandatory in 0xc2 leaves."""
-    msg = leaf_sighash(tx, spent_outputs, input_index, leaf)
+    # key_version in the signature hash is the key type byte: 0x01 SHRINCS, 0x07 hybrid.
+    msg = leaf_sighash(tx, spent_outputs, input_index, leaf, key_version=keystore.key_type(key_id))
     sig, ctr = keystore.sign(key_id, msg, stateless=stateless, note=note, expect_counter=expect_counter)
     full = sig + bytes([SIGHASH_ALL])
     if not verify_leaf_sig(keystore.pubkey(key_id), full, msg):
         raise RuntimeError("freshly made SHRINCS signature does not verify")
     return full, ctr
+
+
+def key_version_of(typed_pubkey):
+    """The signature hash's key_version for a typed 0xc2 key: its type byte."""
+    return bytes(typed_pubkey)[0]
+
+
+def verify_input_sig(typed_pubkey, sig_with_hashtype, tx, spent_outputs, input_index, leaf):
+    """Check a signature for any typed key (SHRINCS or hybrid), computing the sighash for that key's type."""
+    msg = leaf_sighash(tx, spent_outputs, input_index, leaf, key_version=key_version_of(typed_pubkey))
+    return verify_leaf_sig(typed_pubkey, sig_with_hashtype, msg)
 
 
 def verify_leaf_sig(typed_pubkey, sig_with_hashtype, msg):
@@ -110,6 +123,8 @@ def disasm(script):
         if data is not None:
             if len(data) == 49 and data[0] == KEY_TYPE_SHRINCS:
                 out.append(f"<shrincs:{data[1:9].hex()}…>")
+            elif len(data) == 147 and data[0] == 0x07:
+                out.append(f"<hybrid:{data[1:9].hex()}…>")
             elif len(data) > 40:
                 out.append(f"<{len(data)}B:{data[:8].hex()}…>")
             elif len(data) <= 4 and op != 0:

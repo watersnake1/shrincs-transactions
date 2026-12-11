@@ -406,9 +406,10 @@ def sig_note(lock, leaf_name, utxo):
     return f"{lock.type}:{lock.name} leaf {leaf_name} spending {utxo.outpoint}"
 
 
-def describe_sig(key_id, sig, ctr):
+def describe_sig(key_id, sig, ctr, hybrid=False):
     mode = f"stateful counter {ctr}" if ctr is not None else "stateless"
-    return f"{key_id}: {len(sig)} B SHRINCS ({mode})"
+    scheme = "hybrid secp256k1+P-521+SHRINCS" if hybrid else "SHRINCS"
+    return f"{key_id}: {len(sig)} B {scheme} ({mode})"
 
 
 def spend_single(ctx, lock, *, leaf_name, signer_key_id, extra_items=(), payments=(), trailing=(), sweep=None,
@@ -443,7 +444,7 @@ def spend_single(ctx, lock, *, leaf_name, signer_key_id, extra_items=(), payment
                 raise
             continue
         items.append(sig)
-        sigs.append(describe_sig(signer_key_id, sig, ctr))
+        sigs.append(describe_sig(signer_key_id, sig, ctr, ks.kind(signer_key_id) == "hybrid"))
         break
     items.extend(extra_items)
     return finish(ctx, lock, tx, utxo, leaf_name, items, title=title, signatures=sigs, labels=labels,
@@ -513,8 +514,15 @@ def key_record(ks, key_id):
     return {"id": key_id, "pubkey": ks.pubkey(key_id).hex()}
 
 
-def ensure_key(ks, key_id):
-    """Use an existing keystore key, or make it."""
+def ensure_key(ks, key_id, kind="shrincs"):
+    """Use an existing keystore key, or make it (kind "shrincs" = type 0x01, "hybrid" = type 0x07)."""
     if not ks.has(key_id):
-        ks.new_key(key_id)
+        ks.new_key(key_id, kind=kind)
     return ks.pubkey(key_id)
+
+
+def describe_key(pk):
+    """'shrincs:0123…' or 'hybrid(SHRINCS+P-521+secp256k1):0123…' for a typed 0xc2 key."""
+    from ..keystore import KIND_HYBRID, kind_of_pubkey
+    label = "hybrid(SHRINCS+P-521+secp256k1)" if kind_of_pubkey(pk) == KIND_HYBRID else "shrincs"
+    return f"{label}:{bytes(pk)[1:9].hex()}…"

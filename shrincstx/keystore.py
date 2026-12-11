@@ -14,8 +14,9 @@ import hashlib
 import json
 import os
 
-from test_framework.crypto import shrincs
-from test_framework.p2mr import KEY_TYPE_SHRINCS
+from test_framework import key as secp256k1
+from test_framework.crypto import p521, shrincs
+from test_framework.p2mr import KEY_TYPE_HYBRID_SECP256K1, KEY_TYPE_SHRINCS, generate_secp256k1_key
 
 # Unbalanced FXMSS tree of depth 64: counters 0..64, i.e. 65 stateful signatures,
 # the same structure as the SHRINCSnet web wallet and MCP server.
@@ -49,6 +50,24 @@ def stateful_sig_size(counter, structure=DEFAULT_STRUCTURE):
 
 
 STATELESS_SIG_SIZE = 5777
+
+# Key kinds. "hybrid" is PQC key type 0x07: SHRINCS + P-521 + secp256k1 (147-byte key); a signature is
+# BIP340(m)[64] || P521(m || secp)[132] || SHRINCS(m || secp || p521) || hash type, weakest first, so a
+# weaker signature cannot be swapped out without the stronger keys. All three must verify.
+KIND_SHRINCS = "shrincs"
+KIND_HYBRID = "hybrid"
+KINDS = (KIND_SHRINCS, KIND_HYBRID)
+KEY_TYPE_OF_KIND = {KIND_SHRINCS: KEY_TYPE_SHRINCS, KIND_HYBRID: KEY_TYPE_HYBRID_SECP256K1}
+PUBKEY_SIZE = {KEY_TYPE_SHRINCS: 49, KEY_TYPE_HYBRID_SECP256K1: 1 + 48 + p521.PUBKEY_SIZE + 32}  # 49, 147
+HYBRID_CLASSICAL_SIG_SIZE = 64 + p521.SIGNATURE_SIZE  # 196 bytes in front of the SHRINCS part
+
+
+def kind_of_pubkey(typed_pubkey):
+    t = bytes(typed_pubkey)[:1]
+    for kind, kt in KEY_TYPE_OF_KIND.items():
+        if t == bytes([kt]) and len(typed_pubkey) == PUBKEY_SIZE[kt]:
+            return kind
+    return None
 
 
 def _now():
@@ -103,24 +122,36 @@ class Keystore:
         atomic_write_json(self.path, data)
 
     # --- keys ---
-    def new_key(self, key_id, structure=DEFAULT_STRUCTURE, seed=None):
-        """Create a SHRINCS key from 48 fresh random bytes; returns the 49-byte typed public key."""
+    def new_key(self, key_id, structure=DEFAULT_STRUCTURE, seed=None, kind=KIND_SHRINCS):
+        """Create a key from fresh randomness; returns the typed public key as pushed in a 0xc2 leaf.
+
+        kind "shrincs": key type 0x01 (49 B). kind "hybrid": key type 0x07 (147 B), adding a P-521
+        and a secp256k1 key whose signatures must verify too."""
+        if kind not in KINDS:
+            raise KeystoreError(f"unknown key kind {kind!r} (choose {', '.join(KINDS)})")
         seed = seed or os.urandom(48)
         sk, pk = self._keygen(seed, structure)
+        entry = {
+            "kind": kind,
+            "seed": seed.hex(),
+            "structure": list(structure),
+            "pubkey": pk.hex(),
+            "next_counter": 0,
+            "created": _now(),
+            "used": [],
+        }
+        if kind == KIND_HYBRID:
+            p521_sk, p521_pk = p521.generate_key(os.urandom(64))
+            secp_sk, secp_pk = generate_secp256k1_key(os.urandom(32))
+            entry.update({"p521_seckey": p521_sk.hex(), "p521_pubkey": p521_pk.hex(),
+                          "secp256k1_seckey": secp_sk.hex(), "secp256k1_pubkey": secp_pk.hex()})
         with self._locked() as data:
             if key_id in data["keys"]:
                 raise KeystoreError(f"key {key_id!r} already exists")
-            data["keys"][key_id] = {
-                "seed": seed.hex(),
-                "structure": list(structure),
-                "pubkey": pk.hex(),
-                "next_counter": 0,
-                "created": _now(),
-                "used": [],
-            }
+            data["keys"][key_id] = entry
             self._write(data)
         self._sk_cache[key_id] = sk
-        return bytes([KEY_TYPE_SHRINCS]) + pk
+        return _typed_pubkey(entry)
 
     @staticmethod
     def _keygen(seed, structure):
@@ -144,13 +175,21 @@ class Keystore:
         return keys[key_id]
 
     def pubkey(self, key_id):
-        """The 49-byte key as pushed in a 0xc2 leaf: type byte 0x01 + 48-byte SHRINCS key."""
-        return bytes([KEY_TYPE_SHRINCS]) + bytes.fromhex(self.entry(key_id)["pubkey"])
+        """The typed key as pushed in a 0xc2 leaf: 0x01 || SHRINCS (49 B), or
+        0x07 || SHRINCS || P-521 || secp256k1 x-only (147 B)."""
+        return _typed_pubkey(self.entry(key_id))
+
+    def kind(self, key_id):
+        return self.entry(key_id).get("kind", KIND_SHRINCS)
+
+    def key_type(self, key_id):
+        """The key type byte, which is also the key_version in the signature hash."""
+        return KEY_TYPE_OF_KIND[self.kind(key_id)]
 
     def find_by_pubkey(self, typed_pubkey):
-        raw = bytes(typed_pubkey)[1:].hex()
+        typed_pubkey = bytes(typed_pubkey)
         for kid, e in self._read()["keys"].items():
-            if e["pubkey"] == raw:
+            if _typed_pubkey(e) == typed_pubkey:
                 return kid
         return None
 
@@ -163,9 +202,10 @@ class Keystore:
     def expected_sig_size(self, key_id, stateless=False):
         """Size of the next signature of this key, with the hash type byte (for fee estimation)."""
         ctr = None if stateless else self.next_counter(key_id)
+        extra = HYBRID_CLASSICAL_SIG_SIZE if self.kind(key_id) == KIND_HYBRID else 0
         if ctr is None:
-            return STATELESS_SIG_SIZE + 1
-        return stateful_sig_size(ctr, tuple(self.entry(key_id)["structure"])) + 1
+            return extra + STATELESS_SIG_SIZE + 1
+        return extra + stateful_sig_size(ctr, tuple(self.entry(key_id)["structure"])) + 1
 
     def _seckey(self, key_id, e):
         if key_id not in self._sk_cache:
@@ -176,7 +216,10 @@ class Keystore:
         return self._sk_cache[key_id]
 
     def sign(self, key_id, msg, *, stateless=False, note="", expect_counter=False):
-        """SHRINCS-sign msg (empty context). Returns (signature without hash type, counter or None).
+        """Sign msg (a signature hash). Returns (signature without hash type, counter or None).
+
+        SHRINCS keys: SHRINCS(msg), empty context. Hybrid keys: secp256k1 || P-521 || SHRINCS, each
+        part signing msg followed by the parts before it; the counter belongs to the SHRINCS part.
 
         expect_counter: the counter (or None for stateless) the caller planned for, e.g. to size the
         fee. If the key moved on meanwhile, CounterMoved is raised before anything is reserved."""
@@ -195,10 +238,16 @@ class Keystore:
                 e["next_counter"] = ctr + 1
             e["used"].append({"counter": ctr, "msg_sha256": hashlib.sha256(msg).hexdigest(), "note": note, "at": _now()})
             self._write(data)
-        sig = shrincs.shrincs_sign(msg, b"", sk, ctr, None)
+        prefix = b""
+        if e.get("kind") == KIND_HYBRID:
+            # Weakest first; each part covers the sighash and every part before it.
+            secp_sig = secp256k1.sign_schnorr(bytes.fromhex(e["secp256k1_seckey"]), msg, aux=os.urandom(32))
+            p521_sig = p521.sign_schnorr(bytes.fromhex(e["p521_seckey"]), msg + secp_sig, aux=os.urandom(32))
+            prefix = secp_sig + p521_sig
+        sig = shrincs.shrincs_sign(msg + prefix, b"", sk, ctr, None)
         if not isinstance(sig, bytes):
             raise KeystoreError(f"signing failed: {sig}")
-        return sig, ctr
+        return prefix + sig, ctr
 
     # --- other secrets (e.g. random lock passwords) ---
     def put_secret(self, name, value_hex):
@@ -210,9 +259,26 @@ class Keystore:
         return self._read().get("secrets", {}).get(name)
 
 
+def _typed_pubkey(e):
+    shr = bytes([KEY_TYPE_SHRINCS]) + bytes.fromhex(e["pubkey"])
+    if e.get("kind", KIND_SHRINCS) == KIND_HYBRID:
+        return (bytes([KEY_TYPE_HYBRID_SECP256K1]) + bytes.fromhex(e["pubkey"]) + bytes.fromhex(e["p521_pubkey"])
+                + bytes.fromhex(e["secp256k1_pubkey"]))
+    return shr
+
+
 def verify(typed_pubkey, msg, sig):
-    """Check a SHRINCS signature (no hash type byte) against a 49-byte typed public key."""
-    typed_pubkey = bytes(typed_pubkey)
-    if len(typed_pubkey) != 49 or typed_pubkey[0] != KEY_TYPE_SHRINCS:
-        return False
-    return shrincs.shrincs_verify(msg, sig, b"", typed_pubkey[1:])
+    """Check a signature (no hash type byte) for a typed 0xc2 key: SHRINCS (0x01) or hybrid (0x07)."""
+    typed_pubkey, sig = bytes(typed_pubkey), bytes(sig)
+    kind = kind_of_pubkey(typed_pubkey)
+    if kind == KIND_SHRINCS:
+        return shrincs.shrincs_verify(msg, sig, b"", typed_pubkey[1:])
+    if kind == KIND_HYBRID:
+        shr_pk, p521_pk, secp_pk = typed_pubkey[1:49], typed_pubkey[49:115], typed_pubkey[115:147]
+        if len(sig) <= HYBRID_CLASSICAL_SIG_SIZE:
+            return False
+        secp_sig, p521_sig, shr_sig = sig[:64], sig[64:196], sig[196:]
+        return (secp256k1.verify_schnorr(secp_pk, secp_sig, msg)
+                and p521.verify_schnorr(p521_pk, p521_sig, msg + secp_sig)
+                and shrincs.shrincs_verify(msg + secp_sig + p521_sig, shr_sig, b"", shr_pk))
+    return False

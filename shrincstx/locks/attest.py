@@ -22,6 +22,7 @@ from test_framework.script import OP_CHECKSEQUENCEVERIFY, OP_CHECKSIG, OP_DROP, 
 from .. import p2mr
 from ..config import HRP
 from .. import envelope as env
+from ..keystore import kind_of_pubkey
 from ..esplora import EsploraError
 from ..keystore import atomic_write_json
 from ..node import NodeError
@@ -104,14 +105,16 @@ def _next_target(ctx, spec):
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
-def new(ctx, name, *, vault_key=None, recovery_key=None, recovery_blocks=common.DEFAULT_RECOVERY_BLOCKS):
+def new(ctx, name, *, vault_key=None, recovery_key=None, recovery_blocks=common.DEFAULT_RECOVERY_BLOCKS,
+        hybrid=False):
     if os.path.exists(Lock.path_for(ctx.cfg, name)):  # before making keys, so a typo leaves nothing behind
         raise LockError(f"lock file exists: {Lock.path_for(ctx.cfg, name)}")
     ks = ctx.keystore
     vault_key = vault_key or f"{name}-vault"
     recovery_key = recovery_key or vault_key
-    vault_pk = common.ensure_key(ks, vault_key)
-    recovery_pk = common.ensure_key(ks, recovery_key)
+    kind = "hybrid" if hybrid else "shrincs"  # hybrid: key type 0x07, SHRINCS + P-521 + secp256k1
+    vault_pk = common.ensure_key(ks, vault_key, kind)
+    recovery_pk = common.ensure_key(ks, recovery_key, kind)
     leaves = [
         ("A", CScript([vault_pk, OP_CHECKSIG]), "vault key signs attestations"),
         ("B", common.recovery_leaf(recovery_blocks, [recovery_pk, OP_CHECKSIG]),
@@ -125,8 +128,8 @@ def new(ctx, name, *, vault_key=None, recovery_key=None, recovery_blocks=common.
         "title": f"new attest vault {lock.name}",
         "address": lock.address,
         "lock_file": lock.path,
-        "vault_key": f"{vault_key} ({vault_pk[1:9].hex()}…)",
-        "recovery_key": f"{recovery_key} ({recovery_pk[1:9].hex()}…)"
+        "vault_key": f"{vault_key} ({common.describe_key(vault_pk)})",
+        "recovery_key": f"{recovery_key} ({common.describe_key(recovery_pk)})"
                         + (" (same as the vault key)" if recovery_key == vault_key else ""),
         "leaves": {n: f"{v['role']}: {v['asm']}" for n, v in lock.data["leaves"].items()},
         "links": {"lock_address": ctx.cfg.address_url(lock.address)},
@@ -303,7 +306,7 @@ def leaf_shape(script):
     ops = [(op, data) for op, data, _ in items]
 
     def is_pk(it):
-        return it[1] is not None and len(it[1]) == SHRINCS_PK_SIZE and it[1][0] == p2mr.KEY_TYPE_SHRINCS
+        return it[1] is not None and kind_of_pubkey(it[1]) is not None  # SHRINCS (0x01) or hybrid (0x07)
 
     if len(ops) == 2 and is_pk(ops[0]) and ops[1][0] == OP_CHECKSIG:
         return ("A", ops[0][1])
@@ -378,9 +381,10 @@ def verify(ctx, txid, *, expect_vault=None, input_index=0, fetch=None):
     if pk is not None and leaf_version == p2mr.LEAF_VERSION_PQC:
         leaf = LeafInfo(script, leaf_version, cb[1:], p2mr.leaf_hash(script))
         # Independent sighash over this tx and all spent outputs (SIGHASH_ALL: every output, incl. OP_RETURN).
-        msg = p2mr.leaf_sighash(tx, spent, input_index, leaf)
-        check("signature", p2mr.verify_leaf_sig(pk, sig, msg),
-              f"{len(sig)} B SHRINCS signature, SIGHASH_ALL, by shrincs:{pk[1:9].hex()}…")
+        # key_version is the key's type byte, so a hybrid key's sighash differs from a plain SHRINCS one.
+        ok = p2mr.verify_input_sig(pk, sig, tx, spent, input_index, leaf)
+        scheme = "hybrid (secp256k1 + P-521 + SHRINCS)" if kind_of_pubkey(pk) == "hybrid" else "SHRINCS"
+        check("signature", ok, f"{len(sig)} B {scheme} signature, SIGHASH_ALL, by {common.describe_key(pk)}")
     else:
         check("signature", False, "no SHRINCS key to check against")
 
@@ -493,8 +497,10 @@ def register(sub):
     n.add_argument("--recovery-key", metavar="KEY_ID", help="key for leaf B (default: the vault key)")
     n.add_argument("--recovery-blocks", type=int, default=common.DEFAULT_RECOVERY_BLOCKS,
                    help=f"leaf B relative timelock (default {common.DEFAULT_RECOVERY_BLOCKS})")
+    n.add_argument("--hybrid", action="store_true",
+                   help="hybrid keys (type 0x07): every signature is secp256k1 + P-521 + SHRINCS, all must verify")
     n.set_defaults(func=lambda ctx, a: new(ctx, a.name, vault_key=a.vault_key, recovery_key=a.recovery_key,
-                                           recovery_blocks=a.recovery_blocks))
+                                           recovery_blocks=a.recovery_blocks, hybrid=a.hybrid))
 
     t = s.add_parser("attest", help="sign a payload with the vault (leaf A)")
     t.add_argument("name")

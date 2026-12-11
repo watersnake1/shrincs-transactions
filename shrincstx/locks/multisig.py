@@ -38,7 +38,8 @@ from test_framework.script import (
 
 from .. import p2mr
 from ..config import HRP
-from ..keystore import STATELESS_SIG_SIZE, atomic_write_json, stateful_sig_size
+from ..keystore import (HYBRID_CLASSICAL_SIG_SIZE, KIND_HYBRID, STATELESS_SIG_SIZE, atomic_write_json,
+                        kind_of_pubkey, stateful_sig_size)
 from ..node import NodeError
 from ..report import emit
 from . import common
@@ -46,7 +47,7 @@ from .common import LockError
 
 LOCK_TYPE = "multisig"
 MAX_KEYS = 16             # OP_16, the largest threshold a small-number opcode pushes
-PUBKEY_SIZE = 49          # 0x01 || 48-byte SHRINCS key
+PUBKEY_SIZES = "49 (0x01 SHRINCS) or 147 (0x07 hybrid SHRINCS+P-521+secp256k1)"
 POLICY_RULES = ("allowed_addresses", "max_output_sats", "max_total_sats", "max_fee", "max_fee_rate",
                 "allow_op_return")
 MIN_SIG_SIZE = stateful_sig_size(0) + 1      # 549 B: smallest stateful SHRINCS signature + hash type
@@ -85,7 +86,8 @@ def _small_num(op, data):
 
 
 def _is_key(data):
-    return data is not None and len(data) == PUBKEY_SIZE and data[0] == KEY_TYPE_SHRINCS
+    """A typed 0xc2 key this tool can sign for: SHRINCS (0x01, 49 B) or hybrid (0x07, 147 B)."""
+    return data is not None and kind_of_pubkey(data) is not None
 
 
 def parse_leaf(script):
@@ -140,7 +142,7 @@ def _load_json(path, what):
 
 
 def parse_pubkey(arg):
-    """A co-signer key: 98 hex chars (49-byte typed SHRINCS key) or a KEY_ID.pub.json file from `keygen`.
+    """A co-signer key: hex of a typed 0xc2 key (49-byte SHRINCS or 147-byte hybrid) or a KEY_ID.pub.json file.
 
     Returns (key_id or None, pubkey bytes)."""
     key_id = None
@@ -152,7 +154,7 @@ def parse_pubkey(arg):
     except ValueError:
         raise LockError(f"{arg!r}: not hex and not a public key file")
     if not _is_key(pk):
-        raise LockError(f"{arg[:20]}...: a SHRINCS key is {PUBKEY_SIZE} bytes starting 01 ({len(pk)} bytes given)")
+        raise LockError(f"{arg[:20]}...: a key is {PUBKEY_SIZES} bytes ({len(pk)} bytes given)")
     return key_id, pk
 
 
@@ -210,23 +212,27 @@ def witness_sizes(n, k, holder_size, cosigner_size):
 # ---------------------------------------------------------------------------
 # keygen / new / join
 # ---------------------------------------------------------------------------
-def keygen(ctx, key_id, ks=None, out=None):
-    """A co-signer makes its own SHRINCS key (in its own keystore) and publishes {key_id, pubkey}."""
+def keygen(ctx, key_id, ks=None, out=None, hybrid=False):
+    """A co-signer makes its own key (in its own keystore) and publishes {key_id, pubkey}.
+
+    hybrid: key type 0x07 (SHRINCS + P-521 + secp256k1), so its signatures need all three schemes."""
     ks = ks or ctx.keystore
-    pk = ks.new_key(key_id)
+    pk = ks.new_key(key_id, kind=KIND_HYBRID if hybrid else "shrincs")
     out = out or os.path.join(ctx.cfg.locks_dir, f"{key_id}.pub.json")
     atomic_write_json(out, {"format": "shrincstx-multisig-pubkey", "key_id": key_id, "pubkey": pk.hex()}, mode=0o644)
     return {
         "title": f"co-signer key {key_id}",
         "keystore": ks.path,
         "pubkey": pk.hex(),
+        "key_type": common.describe_key(pk),
         "public_file": out,
         "stateful_signatures": "65 (counters 0-64), then stateless",
         "next": [f"give {out} (or the pubkey hex) to the holder: stx multisig new NAME --cosigner {out} ..."],
     }
 
 
-def new(ctx, name, cosigner_args, threshold, holder_key=None, recovery_blocks=common.DEFAULT_RECOVERY_BLOCKS):
+def new(ctx, name, cosigner_args, threshold, holder_key=None, recovery_blocks=common.DEFAULT_RECOVERY_BLOCKS,
+        holder_hybrid=False):
     parsed = [parse_pubkey(a) for a in cosigner_args]
     cos = [pk for _, pk in parsed]
     if not 1 <= len(cos) <= MAX_KEYS:
@@ -237,7 +243,7 @@ def new(ctx, name, cosigner_args, threshold, holder_key=None, recovery_blocks=co
         raise LockError("a co-signer key is given twice")
     base = os.path.splitext(os.path.basename(common.Lock.path_for(ctx.cfg, name)))[0]
     holder_id = holder_key or f"{base}-holder"
-    holder = common.ensure_key(ctx.keystore, holder_id)
+    holder = common.ensure_key(ctx.keystore, holder_id, KIND_HYBRID if holder_hybrid else "shrincs")
     if holder in cos:
         raise LockError("the holder key is also a co-signer key: the holder would count twice")
     leaves = [
@@ -345,6 +351,8 @@ def prepare(ctx, name, *, to=(), fee_rate=1.0, fee=None, outpoint=None, op_retur
     # signature (counter 64, 1563 B + hash type), or a stateless one with --stateless. The holder's next
     # signature size is known exactly from its keystore. Overestimating only raises the fee rate a little.
     co_size = STATELESS_SIG_SIZE + 1 if ctx.stateless else MAX_STATEFUL_SIG_SIZE
+    if any(kind_of_pubkey(c) == KIND_HYBRID for c in cos):
+        co_size += HYBRID_CLASSICAL_SIG_SIZE  # a hybrid signature adds secp256k1 (64 B) + P-521 (132 B)
     holder_size = None if recovery else ctx.keystore.expected_sig_size(lock.key_id("holder"), ctx.stateless)
     sizes = common.leaf_witness_sizes(lock, leaf_name, witness_sizes(len(cos), k, holder_size, co_size))
     tx, fee, labels = common.plan_tx(utxo, payments, trailing, sweep, sequence, sizes, fee_rate=fee_rate, fee=fee)
@@ -493,8 +501,13 @@ def review_request(ctx, req, pubkey, cosign_info=None):
     spent_outputs = [p2mr.spent_output(so["amount"], spk)]
     n, k = len(shape["cosigners"]), shape["threshold"]
     holder = shape["kind"] == "A"
-    lo = [MIN_SIG_SIZE] * k + [0] * (n - k) + ([MIN_SIG_SIZE] if holder else [])
-    hi = witness_sizes(n, k, STATELESS_SIG_SIZE + 1 if holder else None, STATELESS_SIG_SIZE + 1)
+    hyb = [kind_of_pubkey(c) == KIND_HYBRID for c in shape["cosigners"]]
+    extra = HYBRID_CLASSICAL_SIG_SIZE  # hybrid signatures carry secp256k1 + P-521 parts in front
+    h_extra = extra if holder and kind_of_pubkey(shape["holder"]) == KIND_HYBRID else 0
+    co_lo = MIN_SIG_SIZE + (extra if all(hyb) else 0)
+    co_hi = STATELESS_SIG_SIZE + 1 + (extra if any(hyb) else 0)
+    lo = [co_lo] * k + [0] * (n - k) + ([MIN_SIG_SIZE + h_extra] if holder else [])
+    hi = witness_sizes(n, k, STATELESS_SIG_SIZE + 1 + h_extra if holder else None, co_hi)
     vs = tuple(common.vsize_with_witness(tx, [s + [len(script), len(cb)]]) for s in (lo, hi))
     return tx, spent_outputs, leaf_info(script, cb), shape, fee, vs, notes
 
@@ -553,7 +566,7 @@ def cosign(ctx, request_path, key_id, *, ks=None, policy=None, yes=False, out=No
         "signed": common.now(),
     }, mode=0o644)
     summary.update({
-        "signed": common.describe_sig(key_id, sig, ctr),
+        "signed": common.describe_sig(key_id, sig, ctr, ks.kind(key_id) == KIND_HYBRID),
         "signature_file": out,
         "next": [f"send {out} to whoever finalizes (the holder; for leaf B any co-signer)"],
     })
@@ -563,7 +576,7 @@ def cosign(ctx, request_path, key_id, *, ks=None, policy=None, yes=False, out=No
 # ---------------------------------------------------------------------------
 # finalize
 # ---------------------------------------------------------------------------
-def collect_signatures(sig_paths, txid, cosigners, msg):
+def collect_signatures(sig_paths, txid, cosigners, tx, spent_outputs, leaf):
     """Check each signature file; returns {co-signer index: signature}. Any bad file is refused outright."""
     got = {}
     for path in sig_paths:
@@ -577,7 +590,8 @@ def collect_signatures(sig_paths, txid, cosigners, msg):
             raise LockError(f"{path}: malformed signature file")
         if pk not in cosigners:
             raise LockError(f"{path}: {pk[1:9].hex()}… is not a co-signer of this lock")
-        if not sig or not p2mr.verify_leaf_sig(pk, sig, msg):
+        # Sighash per key: key_version is the key's type byte (0x01 SHRINCS, 0x07 hybrid).
+        if not sig or not p2mr.verify_input_sig(pk, sig, tx, spent_outputs, 0, leaf):
             raise LockError(f"{path}: the signature does not verify for this spend")
         got.setdefault(cosigners.index(pk), sig)
     return got
@@ -608,8 +622,7 @@ def finalize(ctx, name, sig_paths, request_path=None):
         common.recovery_check(lock, utxo)
     cos, k = _cosigners(lock), lock.data["params"]["threshold"]
     spent_outputs = [utxo.as_spent_output()]
-    msg = p2mr.leaf_sighash(tx, spent_outputs, 0, leaf)
-    got = collect_signatures(sig_paths, tx.txid_hex, cos, msg)
+    got = collect_signatures(sig_paths, tx.txid_hex, cos, tx, spent_outputs, leaf)
     if len(got) < k:
         raise LockError(f"{len(got)} valid co-signer signature(s); this lock needs {k} of {len(cos)}")
     # Exactly k: OP_NUMEQUAL compares the count of valid signatures with k, so k+1 would FAIL the spend.
@@ -625,7 +638,9 @@ def finalize(ctx, name, sig_paths, request_path=None):
     # sits i items below the top of the co-signer part: the list is reversed.
     items = [got[i] if i in used else b"" for i in reversed(range(len(cos)))]
     keys = lock.data["keys"]
-    sigs = [f"{_cosigner_label(keys, i, cos[i])}: {len(got[i])} B SHRINCS" for i in used]
+    sigs = [f"{_cosigner_label(keys, i, cos[i])}: {len(got[i])} B "
+            f"{'hybrid secp256k1+P-521+SHRINCS' if kind_of_pubkey(cos[i]) == KIND_HYBRID else 'SHRINCS'}"
+            for i in used]
     if leaf_name == "A":
         holder_id = lock.key_id("holder")
         if not ctx.keystore.has(holder_id):
@@ -634,7 +649,8 @@ def finalize(ctx, name, sig_paths, request_path=None):
         hsig, ctr = p2mr.sign_leaf(ctx.keystore, holder_id, tx, spent_outputs, 0, leaf, stateless=ctx.stateless,
                                    note=common.sig_note(lock, leaf_name, utxo))
         items.append(hsig)
-        sigs.append("holder " + common.describe_sig(holder_id, hsig, ctr))
+        sigs.append("holder " + common.describe_sig(holder_id, hsig, ctr,
+                                                    ctx.keystore.kind(holder_id) == KIND_HYBRID))
     labels = [o.get("to", "") for o in req.get("outputs", [])]
     return common.finish(ctx, lock, tx, utxo, leaf_name, items,
                          title=f"multisig spend of {lock.name} (leaf {leaf_name})", signatures=sigs, labels=labels,
@@ -656,7 +672,10 @@ def analyze_spend(tx, spent_outputs, input_index=0):
         raise LockError("the spent leaf is not a multisig leaf")
     spk = bytes(spent_outputs[input_index].scriptPubKey)
     cb_ok = len(spk) == 34 and p2mr.verify_control_block(script, cb, spk[2:])
-    msg = p2mr.leaf_sighash(tx, spent_outputs, input_index, leaf_info(script, cb))
+    leaf = leaf_info(script, cb)
+
+    def ok(pk, sig):  # each key's sighash uses its own type byte as key_version
+        return p2mr.verify_input_sig(pk, sig, tx, spent_outputs, input_index, leaf)
     cos, k = shape["cosigners"], shape["threshold"]
     holder_sig = None
     if shape["kind"] == "A":
@@ -666,18 +685,18 @@ def analyze_spend(tx, spent_outputs, input_index=0):
     if len(items) != len(cos):
         raise LockError(f"{len(items)} co-signer items for {len(cos)} keys")
     sig_of = dict(zip(range(len(cos)), reversed(items)))  # bottom item is co-signer n
-    signed = {i + 1: p2mr.verify_leaf_sig(cos[i], s, msg) for i, s in sig_of.items() if s}
+    signed = {i + 1: ok(cos[i], s) for i, s in sig_of.items() if s}
     res = {
         "leaf": shape["kind"],
         "control_block_ok": cb_ok,
         "threshold": f"{k} of {len(cos)}",
         "cosigners_signed": sorted(signed),
         "all_signatures_valid": all(signed.values()) and (holder_sig is None or
-                                                          p2mr.verify_leaf_sig(shape["holder"], holder_sig, msg)),
+                                                          ok(shape["holder"], holder_sig)),
         "count_matches_threshold": len(signed) == k,
     }
     if holder_sig is not None:
-        res["holder_signed"] = p2mr.verify_leaf_sig(shape["holder"], holder_sig, msg)
+        res["holder_signed"] = ok(shape["holder"], holder_sig)
     if shape["kind"] == "B":
         res["recovery_blocks"] = shape["csv"]
         res["sequence_ok"] = tx.vin[input_index].nSequence == shape["csv"]
@@ -744,7 +763,9 @@ def register(sub):
     p.add_argument("key_id")
     p.add_argument("--keystore", help="the co-signer's own keystore file, e.g. keys/cosigner-alice.json")
     p.add_argument("--out", help="public key file (default: LOCKS_DIR/KEY_ID.pub.json)")
-    p.set_defaults(func=lambda ctx, a: keygen(ctx, a.key_id, ctx.keystore_at(a.keystore), a.out))
+    p.add_argument("--hybrid", action="store_true",
+                   help="hybrid key (type 0x07): signatures are secp256k1 + P-521 + SHRINCS, all must verify")
+    p.set_defaults(func=lambda ctx, a: keygen(ctx, a.key_id, ctx.keystore_at(a.keystore), a.out, a.hybrid))
 
     p = ms.add_parser("new", help="holder: make the lock and its public NAME.cosign.json")
     p.add_argument("name")
@@ -754,7 +775,10 @@ def register(sub):
     p.add_argument("--holder-key", help="holder key id in the main keystore (default NAME-holder; made if missing)")
     p.add_argument("--recovery-blocks", type=int, default=common.DEFAULT_RECOVERY_BLOCKS,
                    help=f"leaf B delay (default {common.DEFAULT_RECOVERY_BLOCKS})")
-    p.set_defaults(func=lambda ctx, a: new(ctx, a.name, a.cosigner, a.threshold, a.holder_key, a.recovery_blocks))
+    p.add_argument("--holder-hybrid", action="store_true",
+                   help="make the holder key hybrid (type 0x07: secp256k1 + P-521 + SHRINCS)")
+    p.set_defaults(func=lambda ctx, a: new(ctx, a.name, a.cosigner, a.threshold, a.holder_key, a.recovery_blocks,
+                                           a.holder_hybrid))
 
     p = ms.add_parser("join", help="co-signer: check a NAME.cosign.json and keep a lock file copy (for recovery)")
     p.add_argument("cosign_file")
