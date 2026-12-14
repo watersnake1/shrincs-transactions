@@ -168,6 +168,8 @@ Wallet commands:
 ./stx wallet sweep                   # bitcoind wallet -> P2MR wallet (confirmed coins, no change output)
 ./stx wallet send --to ADDR:SATS [--op-return-text T]   # pay from P2MR; change returns to it
 ./stx wallet recover --to tb1z...    # leaf B: backup key, after 576 blocks, to another P2MR address
+./stx wallet rotate                  # move every coin to a wallet with a fresh key (see 4.4)
+./stx wallet sweep-retired           # move coins that reached a retired wallet address into the wallet
 ./stx wallet dump-keys               # rewrite keys/wallet-keys.txt
 ```
 
@@ -216,6 +218,37 @@ Coins confirm in the next block, which takes about 150 s.
 `locks/` holds the public lock descriptions (including `wallet.json`, the P2MR wallet), signing
 requests and signature files.
 
+### 4.4 Rotating the wallet key
+
+The wallet key's 65 stateful signatures run out eventually. After that every input costs a
+5.8 kB stateless signature, about 10× the fee. `stx wallet balance` shows `stateful_signatures_left`.
+It and every wallet payment warn once 10 or fewer are left.
+
+`stx wallet rotate` starts a new **generation** of the wallet:
+
+1. **Makes the new wallet.** It has a fresh main key, `wallet-main-g2`, then `-g3` and so on.
+   - The key kind (SHRINCS or hybrid) stays the same unless you pass `--hybrid` or `--shrincs`.
+   - The backup key and recovery delay are kept unless you pass `--new-backup` or `--recovery-blocks N`.
+2. **Moves every coin to the new address.** Each transaction spends up to 25 coins into a single
+   output, with no change. Each input is signed by the old key, so it uses one of the old key's
+   counters, or a stateless signature once they run out.
+3. **Switches.** The old wallet file becomes `locks/wallet.gen1.json` (`.gen2`, …), with its
+   successor's address recorded. The new wallet becomes `locks/wallet.json`, which every command
+   uses from then on.
+
+```bash
+./stx --dry-run wallet rotate        # prepares locks/wallet.next.json and checks the moves; switches nothing
+./stx wallet rotate                  # finishes with the same prepared keys and address
+```
+
+- **Interrupted rotations resume.** The new wallet is prepared as `locks/wallet.next.json` before
+  any coin moves. Running `rotate` again reuses it, so a crash or a dry run never produces a second
+  set of keys.
+- **Retired wallets stay usable.** Their leaf B recovery still works.
+- **Payments that reach an old address later** show up as a warning in `wallet balance`.
+  `stx wallet sweep-retired` moves them into the current wallet.
+- **After rotating,** publish the new address wherever you gave out the old one.
+
 ## 5. SHRINCS keys and counters (read this)
 
 A SHRINCS key signs **statefully** with a one-time counter. Each key here has an unbalanced
@@ -235,6 +268,7 @@ tree of depth 64, giving counters 0–64: **65 small signatures**. After that, o
   stale counters.
   - The safe way to use a backup is to sign only statelessly from it: `./stx --stateless …`.
 - **Inspect keys** with `./stx key list` and `./stx key show ID`.
+- **Rotate the wallet before it runs out:** `./stx wallet rotate` (section 4.4).
 
 Each lock's keys are created automatically with names like `NAME-owner`, `NAME-vault` and
 `NAME-holder`. You can also create one yourself with `./stx key new ID`.
@@ -586,7 +620,7 @@ To repeat all of this in one run, use `python3 tests/live_signet.py --broadcast`
 ## 12. Tests
 
 ```bash
-python3 -m unittest discover tests        # 84 tests, offline, ~80 s
+python3 -m unittest discover tests        # 92 tests, offline, ~100 s
 ```
 
 The tests use a fake node and explorer (`tests/fakes.py`), so they run with no node and no
@@ -601,6 +635,7 @@ network. They cover:
 - **Multisig witness order:** a small stack interpreter for
   CHECKSIG/CHECKSIGVERIFY/CHECKSIGADD/NUMEQUAL/CSV proves the order is right.
 - **Multisig refusals:** stale, foreign and too-few signatures, and policy.
+- **Wallet rotation:** every coin moved, batching, dry-run resume, an interrupted switch, retired-wallet sweeps and the low-counter warning.
 - **`stx post`:** the menu, re-prompts, declining (signs nothing), large messages, new vaults and piped input.
 
 The fakes cannot test consensus itself. That is covered by the live transactions in section 11,
@@ -640,7 +675,7 @@ shrincstx/
   p2mr.py                   trees, tb1z addresses, control blocks, sighash, local checks, disassembler
   node.py / esplora.py      bitcoin-cli wrapper / explorer REST client
   faucet.py                 faucet proof of work and claim
-  pqwallet.py               the P2MR wallet: coins, multi-input payments, funding, sweep, recovery
+  pqwallet.py               the P2MR wallet: coins, multi-input payments, funding, sweep, recovery, rotation
   wallet.py                 wallet setup (bitcoin-wallet bridge wallet + P2MR wallet)
   envelope.py               PQAT v2
   post.py                   `stx post`: interactive OP_RETURN messages

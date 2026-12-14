@@ -77,6 +77,11 @@ def _cmd_wallet(ctx, a):
         return pqwallet.send(ctx, a.to, a.op_return_text, a.fee_rate)
     if c == "recover":
         return pqwallet.recover(ctx, a.to, a.fee_rate, a.outpoint)
+    if c == "rotate":
+        return pqwallet.rotate(ctx, hybrid=a.hybrid, new_backup=a.new_backup, recovery_blocks=a.recovery_blocks,
+                               fee_rate=a.fee_rate)
+    if c == "sweep-retired":
+        return pqwallet.sweep_retired(ctx, a.fee_rate)
     return {"title": "keys dumped", "file": wallet.dump_keys(ctx)}
 
 
@@ -107,6 +112,16 @@ def build_parser():
     wr.add_argument("--to", action="append", required=True, metavar="TB1Z_ADDR[:SATS]")
     wr.add_argument("--fee-rate", type=float, default=1.0, help="sat/vB (default 1)")
     wr.add_argument("--outpoint", metavar="TXID:N")
+    wro = wsub.add_parser("rotate", help="move every coin to a wallet with a fresh key (before its counters run out)")
+    kind = wro.add_mutually_exclusive_group()
+    kind.add_argument("--hybrid", dest="hybrid", action="store_true", default=None,
+                      help="the new main key is hybrid (type 0x07)")
+    kind.add_argument("--shrincs", dest="hybrid", action="store_false", help="the new main key is plain SHRINCS")
+    wro.add_argument("--new-backup", action="store_true", help="also make a new backup (leaf B) key; default: keep it")
+    wro.add_argument("--recovery-blocks", type=int, help="leaf B delay for the new wallet (default: as now)")
+    wro.add_argument("--fee-rate", type=float, default=1.0, help="sat/vB (default 1)")
+    wsr = wsub.add_parser("sweep-retired", help="move coins that reached a retired wallet address into the wallet")
+    wsr.add_argument("--fee-rate", type=float, default=1.0, help="sat/vB (default 1)")
     wsub.add_parser("dump-keys", help="rewrite keys/wallet-keys.txt (bitcoind wallet descriptors)")
     w.set_defaults(func=_cmd_wallet)
 

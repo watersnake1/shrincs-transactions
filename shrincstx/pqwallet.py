@@ -11,7 +11,7 @@ import os
 from test_framework.messages import tx_from_hex
 from test_framework.script import OP_CHECKSIG, CScript
 
-from . import p2mr
+from . import p2mr, report
 from .esplora import EsploraError
 from .keystore import CounterMoved, KIND_HYBRID, STATELESS_SIG_SIZE, HYBRID_CLASSICAL_SIG_SIZE, max_counter, \
     stateful_sig_size
@@ -20,6 +20,20 @@ from .locks.common import Lock, LockError, Payment
 from .node import NodeError
 
 LOCK_TYPE = "p2mr-wallet"
+ROTATE_WARN_LEFT = 10  # warn when the wallet key has this many stateful signatures left
+SWEEP_BATCH = 25       # coins per rotation transaction, keeping each well under the standard weight limit
+
+
+def counters_left(ks, key_id):
+    """Stateful signatures the key can still make (0 = stateless only)."""
+    e = ks.entry(key_id)
+    return max(0, max_counter(tuple(e["structure"])) + 1 - e["next_counter"])
+
+
+def rotate_hint(left):
+    if left == 0:
+        return "the wallet key's stateful counters are used up; it signs statelessly (5.8 kB): stx wallet rotate"
+    return f"the wallet key has {left} stateful signature(s) left: stx wallet rotate moves coins to a fresh key"
 
 
 def init(ctx, *, hybrid=False, recovery_blocks=common.DEFAULT_RECOVERY_BLOCKS):
@@ -27,9 +41,12 @@ def init(ctx, *, hybrid=False, recovery_blocks=common.DEFAULT_RECOVERY_BLOCKS):
     name = ctx.cfg.p2mr_wallet
     if os.path.exists(Lock.path_for(ctx.cfg, name)):
         return common.wallet_lock(ctx), False
-    ks = ctx.keystore
     kind = KIND_HYBRID if hybrid else "shrincs"
-    main_id, backup_id = f"{name}-main", f"{name}-backup"
+    return _create(ctx, name, f"{name}-main", f"{name}-backup", kind, recovery_blocks, generation=1), True
+
+
+def _create(ctx, lock_name, main_id, backup_id, kind, recovery_blocks, generation):
+    ks = ctx.keystore
     main_pk = common.ensure_key(ks, main_id, kind)
     backup_pk = common.ensure_key(ks, backup_id, kind)
     leaves = [
@@ -37,10 +54,9 @@ def init(ctx, *, hybrid=False, recovery_blocks=common.DEFAULT_RECOVERY_BLOCKS):
         ("B", common.recovery_leaf(recovery_blocks, [backup_pk, OP_CHECKSIG]),
          f"backup key after {recovery_blocks} blocks"),
     ]
-    lock = Lock.create(ctx.cfg, name, LOCK_TYPE, leaves,
+    return Lock.create(ctx.cfg, lock_name, LOCK_TYPE, leaves,
                        keys={"main": common.key_record(ks, main_id), "backup": common.key_record(ks, backup_id)},
-                       params={}, recovery_blocks=recovery_blocks)
-    return lock, True
+                       params={"generation": generation}, recovery_blocks=recovery_blocks)
 
 
 def _fetch_tx(ctx, txid):
@@ -103,20 +119,24 @@ def _sig_sizes(ks, key_id, n, stateless):
     return counters, sizes
 
 
-def pay(ctx, payments, *, trailing=(), fee_rate=1.0, title="P2MR wallet payment", extra=None, warnings=()):
+def pay(ctx, payments, *, trailing=(), fee_rate=1.0, title="P2MR wallet payment", extra=None, warnings=(),
+        lock=None, coins=None, change=None):
     """Pay fixed amounts from the P2MR wallet (leaf A); change returns to the wallet's own P2MR address.
 
-    Coins are chosen largest first, so most payments spend one coin and use one SHRINCS counter."""
-    lock = common.wallet_lock(ctx)
+    Coins are chosen largest first, so most payments spend one coin and use one SHRINCS counter.
+    With `coins` given, every one of them is spent and `change` (default: the wallet) takes the rest:
+    that is how rotation moves a whole wallet."""
+    lock = lock or common.wallet_lock(ctx)
     ks, key_id = ctx.keystore, lock.key_id("main")
     if any(p.sats is None for p in payments):
         raise LockError("give every --to an amount (ADDR:SATS); the change returns to the P2MR wallet")
-    coins = utxos(ctx, lock)
+    take_all = coins is not None
+    coins = coins if take_all else utxos(ctx, lock)
     if not coins:
         raise LockError(f"the P2MR wallet {lock.address} has no coins: stx faucet (pays it directly), "
                         "or stx wallet sweep if bitcoind's wallet holds some")
     need = sum(p.sats for p in payments) + sum(o.nValue for o in trailing)
-    change = Payment(lock.spk, None, f"{lock.address} (P2MR wallet change)")
+    change = change or Payment(lock.spk, None, f"{lock.address} (P2MR wallet change)")
     leaf = lock.leaf("A")
     script_len, cb_len = len(leaf.script), len(p2mr.control_block(leaf))
 
@@ -128,6 +148,8 @@ def pay(ctx, payments, *, trailing=(), fee_rate=1.0, title="P2MR wallet payment"
             draft, _ = common.build_outputs(sum(u.sats for u in chosen) + 10**15, payments, trailing, change, fee=0)
             tx = common.make_tx(chosen, draft, common.SEQUENCE_RBF)
             fee = common.fee_for(common.vsize_with_witness(tx, [[s, script_len, cb_len] for s in sizes]), fee_rate)
+            if take_all and len(chosen) < len(coins):
+                continue
             if sum(u.sats for u in chosen) >= need + fee + common.DUST_LIMIT:
                 break
         else:
@@ -148,6 +170,9 @@ def pay(ctx, payments, *, trailing=(), fee_rate=1.0, title="P2MR wallet payment"
             if attempt == 2:
                 raise
             continue  # another process signed with this key; re-plan the fee for the new counters
+        left = counters_left(ks, key_id)
+        if left <= ROTATE_WARN_LEFT and lock.path == Lock.path_for(ctx.cfg, ctx.cfg.p2mr_wallet):
+            warnings = list(warnings) + [rotate_hint(left)]
         return common.finish_multi(ctx, lock, tx, chosen, "A", stacks, title=title, signatures=sigs, labels=labels,
                                    extra=extra, warnings=warnings)
 
@@ -207,8 +232,16 @@ def balance(ctx):
             res["warnings"].append("bitcoind's wallet holds coins in classical outputs: stx wallet sweep")
     except (NodeError, KeyError, TypeError):
         pass
-    if res["next_counter"] is None:
-        res["warnings"].append("the wallet key's stateful counters are used up; it now signs statelessly (5.8 kB)")
+    left = counters_left(ctx.keystore, lock.key_id("main"))
+    res["stateful_signatures_left"] = left
+    res["generation"] = lock.data["params"].get("generation", 1)
+    if left <= ROTATE_WARN_LEFT:
+        res["warnings"].append(rotate_hint(left))
+    for old in retired(ctx):
+        held = sum(u.sats for u in utxos(ctx, old))
+        if held:
+            res["warnings"].append(f"retired wallet {old.name} ({old.address}) holds {held} sats: "
+                                   "stx wallet sweep-retired")
     return res
 
 
@@ -233,3 +266,116 @@ def recover(ctx, to_args, fee_rate=1.0, outpoint=None):
     return common.spend_single(ctx, lock, leaf_name="B", signer_key_id=lock.key_id("backup"), payments=payments,
                                sequence=lock.data["recovery_blocks"], fee_rate=fee_rate, utxo=utxo,
                                title=f"P2MR wallet recovery with the backup key")
+
+
+# ---------------------------------------------------------------------------
+# Rotation: a fresh wallet key before the stateful counters run out
+# ---------------------------------------------------------------------------
+def retired(ctx):
+    """Retired wallet generations (locks/<wallet>.genN.json), oldest first."""
+    prefix = f"{ctx.cfg.p2mr_wallet}.gen"
+    return sorted((lk for lk in common.all_locks(ctx.cfg) if lk.type == LOCK_TYPE and lk.name.startswith(prefix)),
+                  key=lambda lk: lk.data["params"].get("generation", 1))
+
+
+def _move_all(ctx, src, dest, fee_rate, title):
+    """Spend every coin of wallet-type lock `src` to `dest` (one output, no change), SWEEP_BATCH coins per tx."""
+    coins = utxos(ctx, src)
+    out = []
+    for i in range(0, len(coins), SWEEP_BATCH):
+        batch = coins[i:i + SWEEP_BATCH]
+        res = pay(ctx, [], lock=src, coins=batch, fee_rate=fee_rate, title=title,
+                  change=Payment(dest.spk, None, f"{dest.address} ({dest.name})"))
+        sats = tx_from_hex(res["tx_hex"]).vout[0].nValue
+        if not ctx.dry_run:
+            dest.record_funding(res["txid"], 0, sats, f"moved from {src.name}")
+        out.append((res, len(batch), sats))
+    return coins, out
+
+
+def _retire(ctx, old, new, final_name):
+    """Archive `old` as <wallet>.genN and install `new` as the wallet. Each step is an atomic file write and
+    a rerun finishes an interrupted switch: the archive is written first, then the wallet file is replaced."""
+    gen = old.data["params"].get("generation", 1)
+    archive_name = f"{final_name}.gen{gen}"
+    old.data["name"] = archive_name
+    old.data["params"].update({"retired": common.now(), "successor": new.address})
+    old.path = Lock.path_for(ctx.cfg, archive_name)
+    old.save()
+    next_path = new.path
+    new.data["name"] = final_name
+    new.path = Lock.path_for(ctx.cfg, final_name)
+    new.save()  # replaces the old wallet file in one rename
+    os.remove(next_path)
+    return old
+
+
+def rotate(ctx, *, hybrid=None, new_backup=False, recovery_blocks=None, fee_rate=1.0):
+    """Make a wallet with a fresh main key, move every coin to it, and retire the old wallet.
+
+    The new wallet is prepared as <wallet>.next.json, so an interrupted or --dry-run rotation resumes
+    with the same keys and address instead of making another set."""
+    name = ctx.cfg.p2mr_wallet
+    old = common.wallet_lock(ctx)
+    ks = ctx.keystore
+    gen = old.data["params"].get("generation", 1)
+    next_name = f"{name}.next"
+
+    if Lock.exists(ctx.cfg, next_name):
+        new = Lock.load(ctx.cfg, next_name)
+        if new.address == old.address:  # crashed after the switch, before removing the .next file
+            os.remove(new.path)
+            return {"title": "rotation already complete", "wallet": old.address,
+                    "generation": gen, "links": {"address": ctx.cfg.address_url(old.address)}}
+        resumed = True
+    else:
+        old_main = old.key_id("main")
+        kind = (KIND_HYBRID if hybrid else "shrincs") if hybrid is not None else ks.kind(old_main)
+        backup_id = f"{name}-backup-g{gen + 1}" if new_backup else old.key_id("backup")
+        new = _create(ctx, next_name, f"{name}-main-g{gen + 1}", backup_id, kind,
+                      recovery_blocks or old.data["recovery_blocks"], generation=gen + 1)
+        resumed = False
+
+    left = counters_left(ks, old.key_id("main"))
+    coins, moves = _move_all(ctx, old, new, fee_rate, f"wallet rotation: generation {gen} -> {gen + 1}")
+    res = {
+        "title": f"{'checked (dry run)' if ctx.dry_run else 'rotated'} the P2MR wallet: generation {gen} -> {gen + 1}",
+        "old_wallet": f"{old.address} (key {old.key_id('main')}, {left} stateful signature(s) left before moving)",
+        "new_wallet": new.address,
+        "new_keys": {"main": f"{new.key_id('main')} ({common.describe_key(ks.pubkey(new.key_id('main')))}), "
+                             f"{counters_left(ks, new.key_id('main'))} stateful signatures",
+                     "backup": f"{new.key_id('backup')}"
+                               f"{' (new)' if new.key_id('backup') != old.key_id('backup') else ' (kept)'}"},
+        "moved": f"{sum(u.sats for u in coins)} sats in {len(coins)} coin(s), "
+                 f"{sum(s for _, _, s in moves)} after fees",
+        "transactions": [f"{r['txid']} ({n} coin(s), fee {r['fee']})" for r, n, _ in moves] or "none (no coins)",
+        "links": {"new_wallet": ctx.cfg.address_url(new.address),
+                  **{f"tx{i + 1}": ctx.cfg.tx_url(r["txid"]) for i, (r, _, _) in enumerate(moves)}},
+        "warnings": [w for r, _, _ in moves for w in r.get("warnings", []) if "rotate" not in w],
+    }
+    if resumed:
+        res["resumed"] = f"used the wallet prepared earlier in {new.path}"
+    if ctx.dry_run:
+        res["next"] = [f"nothing switched; the new wallet waits in {new.path}: rerun without --dry-run"]
+        return res
+    archive = _retire(ctx, old, new, name)
+    res["old_wallet_file"] = f"{archive.path} (leaf B recovery still works there)"
+    res["next"] = [report.confirmation_hint(),
+                   "publish the new address wherever you gave out the old one",
+                   "coins that still reach the old address: stx wallet sweep-retired"]
+    return res
+
+
+def sweep_retired(ctx, fee_rate=1.0):
+    """Move coins that reached a retired wallet's address into the current wallet."""
+    w = common.wallet_lock(ctx)
+    moved, txs = [], []
+    for old in retired(ctx):
+        coins, moves = _move_all(ctx, old, w, fee_rate, f"sweep of retired wallet {old.name}")
+        if coins:
+            moved.append(f"{old.name}: {sum(u.sats for u in coins)} sats in {len(coins)} coin(s)")
+            txs += [r["txid"] for r, _, _ in moves]
+    if not moved:
+        return {"title": "no coins in retired wallets", "retired": [lk.name for lk in retired(ctx)] or "none"}
+    return {"title": f"swept retired wallets into {w.name}", "moved": moved, "to": w.address,
+            "transactions": txs, "links": {f"tx{i + 1}": ctx.cfg.tx_url(t) for i, t in enumerate(txs)}}
