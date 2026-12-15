@@ -254,6 +254,46 @@ It and every wallet payment warn once 10 or fewer are left.
   `stx wallet sweep-retired` moves them into the current wallet.
 - **After rotating,** publish the new address wherever you gave out the old one.
 
+### 4.5 The dashboard
+
+`./stx dash` opens a terminal dashboard (curses) with five views:
+
+| Key | View | Shows |
+|---|---|---|
+| `1` | Overview | Balances, broken down below, plus the main wallet and chain status, with any warnings (classical coins, low counters, coins in a retired wallet) |
+| `2` | P2MR outputs | Every P2MR coin this repo holds: P2MR wallet, locks, retired wallets, pqln wallets and Lightning channel funding outputs. Each shows its confirmations and whether leaf A or the leaf B recovery is open. The detail pane adds the leaf scripts, keys and counters. |
+| `3` | Classical outputs | Coins in bitcoind's bridge wallet (P2TR/P2WPKH, not quantum-safe), with the command that sweeps them |
+| `4` | Lightning | Each pqln node's channels: peer, state, capacity, local and remote balance, HTLCs, who funded it, where closes pay |
+| `5` | Addresses | Every address: the P2MR wallet, locks, pqln wallets, channel outputs and bitcoind's addresses, each with its type, whether it is quantum-safe, and what it holds |
+
+The Overview's balances are split into:
+
+- the P2MR wallet, confirmed and unconfirmed;
+- other locks;
+- retired wallets;
+- pqln wallets;
+- your side of open Lightning channels;
+- classical coins;
+
+plus the quantum-safe and overall totals.
+
+Navigation: `Tab` or `1`–`5` switch view, `↑`/`↓` (or `j`/`k`) and PgUp/PgDn select a row, the
+pane at the bottom shows the selected row's details, `r` refreshes now, and `q` quits. The
+dashboard refreshes itself every 60 s (`--interval N`).
+
+Every refresh runs against the local node only:
+
+- one `scantxoutset` over all of your P2MR addresses;
+- `gettxout` for change you recorded that is still unconfirmed;
+- `listunspent` on bitcoind's wallet;
+- each pqln node's control port. For a stopped node, it reads the channel files instead.
+
+```bash
+./stx dash                    # interactive
+./stx dash --once             # print every view as text and exit
+./stx --json dash --once      # the same snapshot as JSON
+```
+
 ## 5. SHRINCS keys and counters (read this)
 
 A SHRINCS key signs **statefully** with a one-time counter. Each key here has an unbalanced
@@ -626,7 +666,7 @@ To repeat all of this in one run, use `python3 tests/live_signet.py --broadcast`
 ## 12. Tests
 
 ```bash
-python3 -m unittest discover tests        # 92 tests, offline, ~100 s
+python3 -m unittest discover tests        # 97 tests, offline, ~150 s
 ```
 
 The tests use a fake node and explorer (`tests/fakes.py`), so they run with no node and no
@@ -642,6 +682,7 @@ network. They cover:
   CHECKSIG/CHECKSIGVERIFY/CHECKSIGADD/NUMEQUAL/CSV proves the order is right.
 - **Multisig refusals:** stale, foreign and too-few signatures, and policy.
 - **Wallet rotation:** every coin moved, batching, dry-run resume, an interrupted switch, retired-wallet sweeps and the low-counter warning.
+- **Dashboard:** balances, coin and recovery status, unconfirmed change, warnings, and channels of stopped pqln nodes.
 - **`stx post`:** the menu, re-prompts, declining (signs nothing), large messages, new vaults and piped input.
 
 The fakes cannot test consensus itself. That is covered by the live transactions in section 11,
@@ -685,6 +726,7 @@ shrincstx/
   wallet.py                 wallet setup (bitcoin-wallet bridge wallet + P2MR wallet)
   envelope.py               PQAT v2
   post.py                   `stx post`: interactive OP_RETURN messages
+  dashboard.py              `stx dash`: curses dashboard of wallet, outputs, balances, Lightning
   report.py                 human and JSON output
   locks/common.py           lock files, coin lookup, outputs, fees, sign-check-broadcast
   locks/pwlock.py, attest.py, multisig.py

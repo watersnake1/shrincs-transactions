@@ -156,6 +156,12 @@ def build_parser():
 
     post.register(sub)
 
+    da = sub.add_parser("dash", help="terminal dashboard: wallet, P2MR and classical outputs, balances, Lightning")
+    da.add_argument("--once", action="store_true", help="print one snapshot and exit (with --json: as JSON)")
+    da.add_argument("--interval", type=int, default=60, help="seconds between automatic refreshes (default 60)")
+    da.set_defaults(func=lambda ctx, a: __import__("shrincstx.dashboard", fromlist=["run"]).run(
+        ctx, once=a.once, interval=a.interval))
+
     for name in LOCK_TYPES:
         # A broken lock module disables only its own command, never the whole CLI.
         try:
