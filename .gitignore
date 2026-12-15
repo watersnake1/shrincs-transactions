@@ -9,6 +9,10 @@
 # lock files reference key ids and hold spend drafts; keep them local
 /locks/
 
+# py-pqln node data (node seeds, SHRINCS counter state, channels) and its generated symlink layout
+/ln/
+/.pqln/
+
 # --- local binaries / downloads ---
 shrincsnet-bitcoin-*/
 *.tar.gz

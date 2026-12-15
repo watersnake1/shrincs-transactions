@@ -56,7 +56,9 @@ def load():
         p = get(name, default)
         return p if p is None or os.path.isabs(p) else os.path.join(ROOT, p)
 
-    bin_dir = path("SHRINCSNET_BIN", "shrincsnet-bitcoin-d8b7845-x86_64-linux-gnu/bin")
+    # Newest bundle first: 52785a9 adds HashCover (leaf 0xc0, OP_CHECKSHRINCS*), active from height 1850.
+    bundles = [os.path.join(ROOT, f"shrincsnet-bitcoin-{c}-x86_64-linux-gnu", "bin") for c in ("52785a9", "d8b7845")]
+    bin_dir = path("SHRINCSNET_BIN", next((b for b in bundles if os.path.isdir(b)), bundles[0]))
     conf_default = os.path.join(os.path.dirname(bin_dir), "bitcoin.conf")
     keys_dir = path("SHRINCSNET_KEYS_DIR", "keys")
     return Config(

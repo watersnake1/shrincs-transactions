@@ -3,7 +3,7 @@
 # Pinned to the commit the prebuilt SHRINCSnet binaries were built from, so the
 # signer matches the consensus code the node runs. Files are copied unmodified.
 set -euo pipefail
-COMMIT="${1:-d8b78453361927175ce9c3c4465bd9294659f26a}"
+COMMIT="${1:-52785a92f5cbfa7af4be66354b151d7717b0b38f}"
 REPO=https://github.com/shrincsnet/bitcoin-dev
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$HERE/shrincstx/vendor/test_framework"
@@ -14,8 +14,8 @@ git -C "$TMP/bd" sparse-checkout set --no-cone /test/functional/test_framework/ 
 git -C "$TMP/bd" checkout -q "$COMMIT"
 SRC="$TMP/bd/test/functional/test_framework"
 
-# Minimal import closure of p2mr.py (all stdlib-only).
-FILES="__init__.py p2mr.py script.py messages.py key.py segwit_addr.py util.py descriptors.py
+# Minimal import closure of p2mr.py, plus script_util.py for py-pqln (all stdlib-only).
+FILES="__init__.py p2mr.py script.py script_util.py messages.py key.py segwit_addr.py util.py descriptors.py
 crypto/shrincs.py crypto/p521.py crypto/secp256k1.py crypto/ripemd160.py crypto/siphash.py"
 
 rm -rf "$DEST"; mkdir -p "$DEST/crypto"

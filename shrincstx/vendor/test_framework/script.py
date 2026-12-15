@@ -256,6 +256,12 @@ OP_NOP10 = CScriptOp(0xb9)
 # BIP 342 opcodes (Tapscript)
 OP_CHECKSIGADD = CScriptOp(0xba)
 
+# HashCover opcodes (bip-checkshrincs, tapscript only), redefined from OP_SUCCESS210-212.
+# Where HashCover is not active, they are still OP_SUCCESSx (see is_op_success).
+OP_CHECKSHRINCS = CScriptOp(0xd2)
+OP_CHECKSHRINCSVERIFY = CScriptOp(0xd3)
+OP_CHECKSHRINCSADD = CScriptOp(0xd4)
+
 OP_INVALIDOPCODE = CScriptOp(0xff)
 
 OPCODE_NAMES.update({
@@ -371,6 +377,9 @@ OPCODE_NAMES.update({
     OP_NOP9: 'OP_NOP9',
     OP_NOP10: 'OP_NOP10',
     OP_CHECKSIGADD: 'OP_CHECKSIGADD',
+    OP_CHECKSHRINCS: 'OP_CHECKSHRINCS',
+    OP_CHECKSHRINCSVERIFY: 'OP_CHECKSHRINCSVERIFY',
+    OP_CHECKSHRINCSADD: 'OP_CHECKSHRINCSADD',
     OP_INVALIDOPCODE: 'OP_INVALIDOPCODE',
 })
 

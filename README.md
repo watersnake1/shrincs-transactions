@@ -79,21 +79,26 @@ These come from `doc/p2mr-pqc.md` in
 ## 3. Prerequisites
 
 - **The SHRINCSnet binaries**, unpacked in this folder from
-  <https://shrincsnet.com/downloads/shrincsnet-bitcoin-d8b7845-x86_64-linux-gnu.tar.gz>
-  (default path `shrincsnet-bitcoin-d8b7845-x86_64-linux-gnu/bin`). Both the tarball and the
+  <https://shrincsnet.com/downloads/shrincsnet-bitcoin-52785a9-x86_64-linux-gnu.tar.gz>
+  (check it against <https://shrincsnet.com/downloads/SHA256SUMS>). Both the tarball and the
   unpacked folder are gitignored.
+  - The default path is `shrincsnet-bitcoin-52785a9-x86_64-linux-gnu/bin`. If that folder is
+    missing, the older `d8b7845` bundle is used instead.
+  - 52785a9 adds HashCover (leaf 0xc0, `OP_CHECKSHRINCS*`), active on SHRINCSnet from height 1850.
+    A d8b7845 node still follows the chain, but it does not accept HashCover spends into its
+    mempool. The pqln HashCover channels in section 15 need 52785a9.
 - **A running, synced node**, started with the bundled config:
 
   ```bash
-  shrincsnet-bitcoin-d8b7845-x86_64-linux-gnu/bin/bitcoind \
-      -conf="$PWD/shrincsnet-bitcoin-d8b7845-x86_64-linux-gnu/bitcoin.conf" -daemon
+  shrincsnet-bitcoin-52785a9-x86_64-linux-gnu/bin/bitcoind \
+      -conf="$PWD/shrincsnet-bitcoin-52785a9-x86_64-linux-gnu/bitcoin.conf" -daemon
   ```
 
   The node does the checking (`testmempoolaccept`) and the broadcasting (`sendrawtransaction`).
   `--broadcast-via esplora` uses the explorer instead.
 - **Python 3.11 or newer.** Only the standard library is needed.
   - The SHRINCS signer is the reference Python code from bitcoin-dev's test framework. It is
-    vendored, unmodified, in `shrincstx/vendor/test_framework`, pinned to commit `d8b7845`,
+    vendored, unmodified, in `shrincstx/vendor/test_framework`, pinned to commit `52785a9`,
     the commit the binaries were built from.
   - To re-vendor it, run `scripts/vendor_test_framework.sh`.
   - Speed: key generation takes about 0.8 s, a stateful signature 0.1 s, a stateless one 4 s.
@@ -153,7 +158,7 @@ This does the following:
 The manual equivalent of steps 1–2:
 
 ```bash
-B=shrincsnet-bitcoin-d8b7845-x86_64-linux-gnu/bin
+B=shrincsnet-bitcoin-52785a9-x86_64-linux-gnu/bin
 $B/bitcoin-wallet -signet -signetchallenge=512103e315631984f5d5cbe7e95fe0cf05e9807e90a951c63fa4c01935e59286fb612551ae \
     -wallet=shrincsnet-funder create
 $B/bitcoin-cli -signet loadwallet shrincsnet-funder
@@ -682,12 +687,86 @@ shrincstx/
   report.py                 human and JSON output
   locks/common.py           lock files, coin lookup, outputs, fees, sign-check-broadcast
   locks/pwlock.py, attest.py, multisig.py
-  vendor/test_framework/    bitcoin-dev test framework subset (MIT), pinned at d8b7845
+  vendor/test_framework/    bitcoin-dev test framework subset (MIT), pinned at 52785a9
+  pqln.py                   ./pqln: runs py-pqln against this node and framework
 scripts/vendor_test_framework.sh
+external/py-pqln/           git submodule: ZeusLN/py-pqln, post-quantum Lightning prototype
+pqln                        wrapper for python3 -m shrincstx.pqln
 tests/
 ```
 
-## 15. References
+## 15. Lightning: py-pqln
+
+[ZeusLN/py-pqln](https://github.com/ZeusLN/py-pqln) is a prototype post-quantum Lightning channel:
+Poon-Dryja channels whose outputs are P2MR, signed with SHRINCS. It supports two families of proposals:
+
+- Dual-Leaf (leaf 0xc2/0xc4);
+- HashCover (leaf 0xc0, `OP_CHECKSHRINCS`), including secp256k1 and MuSig2 hybrids.
+
+It also supports zero-fee TRUC commitments and splicing. It is included as a git submodule in
+`external/py-pqln`, pinned to commit `9547430`.
+
+```bash
+git submodule update --init          # after cloning this repo
+./pqln --help
+```
+
+**How it is wired to this repo.** pqln expects a bitcoin-dev checkout in `$PQLN_BITCOIN_DEV`. It
+imports the test framework from `test/functional`, and its regtest tests start `build/bin/bitcoind`.
+`./pqln` creates that layout in `.pqln/bitcoin-dev` (gitignored) from two symlinks:
+
+- `test/functional/test_framework` points to `shrincstx/vendor/test_framework`. That copy is
+  vendored at 52785a9 and now includes `script_util.py`, so `stx` and pqln sign with the same code.
+- `build/bin` points to the node bundle's `bin/`, the folder `SHRINCSNET_BIN` names.
+
+**Defaults for SHRINCSnet.** `./pqln node NAME` starts `python3 -m pqln.node` with:
+
+| Option | Value |
+|---|---|
+| `--datadir` | `ln/NAME` (gitignored: it holds the node seed and SHRINCS counter state) |
+| `--network` / `--bitcoin-datadir` / `--rpcport` | `signet`, `~/.bitcoin` (or `SHRINCSNET_DATADIR`), 38332 |
+| `--wallet` | `shrincsnet-funder`, the bitcoind wallet. pqln needs a loaded wallet for its RPC URL. |
+| `--peer-port` / `--control-port` | 39735/39736 for the first node, then 39745/39746, …; saved in `ln/NAME/pqln-ports.json` |
+| `--pq-wallet` | on: channels are funded from the node's P2MR address, and closes and sweeps pay back to it. Pass `--classical-wallet` to use bitcoind's wallet instead. |
+
+Any `pqln.node` option you pass overrides these defaults. For example, `--proposal hashcover`,
+`--truc` or `--feerate 3`. The default proposal is `dual-leaf`.
+
+**A channel between two local nodes**, each command run in its own terminal:
+
+```bash
+./pqln node alice --proposal hashcover          # peers on 39735, control on 39736
+./pqln node bob   --proposal hashcover          # peers on 39745, control on 39746
+
+./pqln fund alice 2000000                       # alice's P2MR address, paid from this repo's P2MR wallet
+# wait one block: pqln's wallet counts only confirmed coins
+./pqln cli alice connect 127.0.0.1 39745
+./pqln cli alice open <bob node_id> 1000000     # node_id from: ./pqln cli bob getinfo
+./pqln cli bob invoice 100000000                # msat
+./pqln cli alice pay <invoice>
+./pqln cli alice close <channel_id> pqc         # or forceclose
+```
+
+**py-pqln's own tests** run on a private regtest chain with the bundle's `bitcoind`:
+
+```bash
+./pqln run tests/e2e_hashcover_regtest.py --pq-wallet
+./pqln run tests/e2e_regtest.py
+./pqln run tools/compare_proposals.py
+```
+
+**Before relying on it:**
+
+- pqln keeps its own SHRINCS keys and counters in `ln/NAME`. Treat that folder like `keys/`:
+  never copy it back over a newer one.
+- Its README lists what it does not implement: channel re-establishment, gossip, BOLT 11, and an
+  encrypted transport. Use test coins only.
+- Update the pinned version with
+  `git -C external/py-pqln fetch && git -C external/py-pqln checkout <commit>`, then commit the new
+  submodule pointer. If a newer pqln needs a newer node, re-vendor the framework at that node's
+  commit (`scripts/vendor_test_framework.sh <commit>`).
+
+## 16. References
 
 - SHRINCSnet documentation: <https://shrincsnet.com/llms-full.txt>
 - P2MR / PQC specification: <https://github.com/shrincsnet/bitcoin-dev/blob/26-12-08-p2mr-shrincs-p521/doc/p2mr-pqc.md>

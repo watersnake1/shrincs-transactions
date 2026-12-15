@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# py-pqln on this repo's SHRINCSnet node: ./pqln node|cli|fund|run|env ...  (see shrincstx/pqln.py)
+cd "$(dirname "$(readlink -f "$0")")" && exec python3 -m shrincstx.pqln "$@"
