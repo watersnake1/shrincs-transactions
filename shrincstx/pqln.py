@@ -14,6 +14,9 @@ tests start bitcoind from $PQLN_BITCOIN_DEV/build/bin. We build that layout from
   ./pqln cli NAME METHOD [PARAMS...]      call a running node's control port
   ./pqln fund NAME SATS [--fee-rate R] [--dry-run]
                                           pay the node's P2MR address from this repo's P2MR wallet
+  ./pqln open NAME PEER_ID SATS [--fee-rate R] [--close-to wallet|node|TB1Z_ADDR] [--dry-run]
+                                          open a channel funded in ONE transaction from this repo's
+                                          P2MR wallet; closes pay back to it (--close-to wallet, default)
   ./pqln run FILE [ARGS...]               run a py-pqln script, e.g. tests/e2e_regtest.py
   ./pqln env                              print the exports, for eval "$(./pqln env)"
 """
@@ -234,6 +237,77 @@ def fund(cfg, name, sats, fee_rate, dry_run=False):
     report.emit(res)
 
 
+def _opt(rest, flag, default=None):
+    """Pop `flag VALUE` (or a bare `flag` if default is a bool) from rest."""
+    if flag not in rest:
+        return rest, default
+    i = rest.index(flag)
+    if isinstance(default, bool):
+        return rest[:i] + rest[i + 1:], True
+    return rest[:i] + rest[i + 2:], rest[i + 1]
+
+
+def open_from_wallet(cfg, name, peer_id, sats, fee_rate=1.0, close_to="wallet", dry_run=False):
+    """A channel whose funding transaction spends this repo's P2MR wallet directly (pqln openext/fundext).
+
+    1. plan the funding payment against a stand-in P2MR output: checks the coins and fee, signs nothing;
+    2. openext: the nodes negotiate and alice's node returns the channel's funding address;
+    3. plan the real payment to it and hand the unsigned transaction to the node (fundext): the nodes
+       exchange commitment signatures for its txid, so the channel can always be closed;
+    4. only then sign it with the wallet's SHRINCS key, check it with testmempoolaccept and broadcast it."""
+    from . import pqwallet, report
+    from .locks import common
+    from .locks.common import Ctx, LockError, Payment
+
+    ctx = Ctx(cfg, as_json=False, dry_run=dry_run, stateless=False, broadcast_via=cfg.broadcast)
+    try:
+        wallet = common.wallet_lock(ctx)
+        if close_to == "wallet":
+            close_spk, close_label = wallet.spk, f"{wallet.address} (this repo's P2MR wallet)"
+        elif close_to == "node":
+            close_spk, close_label = None, f"node {name}'s own P2MR wallet"
+        else:
+            close_spk = ctx.node.address_spk(close_to)
+            common.require_p2mr(close_spk, "--close-to")
+            close_label = close_to
+        stand_in = bytes([0x52, 0x20]) + bytes(32)  # same size as the channel's P2MR funding output
+        preview = pqwallet.plan_pay(ctx, [Payment(stand_in, sats, "channel funding")], fee_rate=fee_rate)
+        coins = ", ".join(f"{u.outpoint} ({u.sats} sats)" for u in preview["coins"])
+        if dry_run:
+            report.emit({"title": f"channel funding preview (dry run): nothing negotiated or signed",
+                         "node": name, "peer": peer_id, "capacity": f"{sats} sats",
+                         "spends": coins, "fee": f"{preview['fee']} sats at {fee_rate:g} sat/vB",
+                         "change": f"{wallet.address} (P2MR wallet)", "close_to": close_label,
+                         "next": [f"./pqln open {name} {peer_id} {sats}" + (f" --close-to {close_to}"
+                                                                           if close_to != "wallet" else "")]})
+            return
+        req = _call(name, "openext", peer_id, sats, close_spk.hex() if close_spk else "", timeout=120)
+        spk = bytes.fromhex(req["funding_spk"])
+        if not common.is_p2mr_spk(spk):
+            raise LockError(f"node returned a non-P2MR funding output {req['funding_address']}")
+        plan = pqwallet.plan_pay(ctx, [Payment(spk, sats, f"{req['funding_address']} (channel funding)")],
+                                 fee_rate=fee_rate)
+        txid = plan["tx"].txid_hex
+        opened = _call(name, "fundext", req["channel_id"], plan["tx"].serialize_without_witness().hex(),
+                       timeout=600)
+        if opened["funding_txid"] != txid:
+            raise LockError(f"node committed to {opened['funding_txid']}, not the planned {txid}; nothing signed")
+        # Commitments are signed both ways for this txid: now the funding transaction may be signed.
+        res = pqwallet.sign_plan(ctx, plan, strict=False, title=f"channel funded from the P2MR wallet ({name})",
+                                 extra={"channel_id": req["channel_id"],
+                                        "funding_output": f"{txid}:{opened['funding_vout']} "
+                                                          f"({sats} sats to {req['funding_address']})",
+                                        "close_to": close_label})
+    except LockError as e:
+        sys.exit(f"error: {e}")
+    except RuntimeError as e:  # the node refused (pqln control error)
+        sys.exit(f"error from node {name}: {e}")
+    res.setdefault("next", []).extend([
+        f"the channel is usable after 1 confirmation: ./pqln cli {name} listchannels",
+        f"close: ./pqln cli {name} close {req['channel_id']} pqc"])
+    report.emit(res)
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help", "help"):
@@ -270,6 +344,12 @@ def main(argv=None):
         dry_run = "--dry-run" in rest
         rest = [a for a in rest if a != "--dry-run"]
         fund(cfg, rest[0], int(rest[1]), fee_rate, dry_run)
+        return 0
+    elif cmd == "open" and len(rest) >= 3:
+        rest, fee_rate = _opt(rest, "--fee-rate", "1")
+        rest, close_to = _opt(rest, "--close-to", "wallet")
+        rest, dry_run = _opt(rest, "--dry-run", False)
+        open_from_wallet(cfg, rest[0], rest[1], int(rest[2]), float(fee_rate), close_to, dry_run)
         return 0
     elif cmd == "run" and rest:
         script = rest[0] if os.path.isabs(rest[0]) else os.path.join(PQLN_DIR, rest[0])

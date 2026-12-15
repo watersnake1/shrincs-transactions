@@ -119,13 +119,12 @@ def _sig_sizes(ks, key_id, n, stateless):
     return counters, sizes
 
 
-def pay(ctx, payments, *, trailing=(), fee_rate=1.0, title="P2MR wallet payment", extra=None, warnings=(),
-        lock=None, coins=None, change=None):
-    """Pay fixed amounts from the P2MR wallet (leaf A); change returns to the wallet's own P2MR address.
+def plan_pay(ctx, payments, *, trailing=(), fee_rate=1.0, lock=None, coins=None, change=None):
+    """Choose coins and lay out an unsigned payment from the P2MR wallet (leaf A). Nothing is signed.
 
     Coins are chosen largest first, so most payments spend one coin and use one SHRINCS counter.
     With `coins` given, every one of them is spent and `change` (default: the wallet) takes the rest:
-    that is how rotation moves a whole wallet."""
+    that is how rotation moves a whole wallet. The fee is sized for the counters the key will use next."""
     lock = lock or common.wallet_lock(ctx)
     ks, key_id = ctx.keystore, lock.key_id("main")
     if any(p.sats is None for p in payments):
@@ -139,42 +138,60 @@ def pay(ctx, payments, *, trailing=(), fee_rate=1.0, title="P2MR wallet payment"
     change = change or Payment(lock.spk, None, f"{lock.address} (P2MR wallet change)")
     leaf = lock.leaf("A")
     script_len, cb_len = len(leaf.script), len(p2mr.control_block(leaf))
+    chosen = []
+    for coin in coins:
+        chosen.append(coin)
+        counters, sizes = _sig_sizes(ks, key_id, len(chosen), ctx.stateless)
+        draft, _ = common.build_outputs(sum(u.sats for u in chosen) + 10**15, payments, trailing, change, fee=0)
+        tx = common.make_tx(chosen, draft, common.SEQUENCE_RBF)
+        fee = common.fee_for(common.vsize_with_witness(tx, [[s, script_len, cb_len] for s in sizes]), fee_rate)
+        if take_all and len(chosen) < len(coins):
+            continue
+        if sum(u.sats for u in chosen) >= need + fee + common.DUST_LIMIT:
+            break
+    else:
+        total = sum(u.sats for u in coins)
+        raise LockError(f"the P2MR wallet holds {total} sats in {len(coins)} coin(s); "
+                        f"this payment needs {need} + fees")
+    outs, labels = common.build_outputs(sum(u.sats for u in chosen), payments, trailing, change, fee=fee)
+    return {"lock": lock, "key_id": key_id, "tx": common.make_tx(chosen, outs, common.SEQUENCE_RBF),
+            "coins": chosen, "labels": labels, "counters": counters, "fee": fee}
 
+
+def sign_plan(ctx, plan, *, title, extra=None, warnings=(), strict=True):
+    """Sign every input of a plan_pay() transaction, check it with the node and broadcast it.
+
+    strict: refuse (CounterMoved) if another process used the counters the fee was sized for, so the
+    caller can re-plan. Not strict: sign with whatever counters come next and keep the transaction as
+    planned (needed once its txid is committed elsewhere, e.g. a channel); the fee rate may differ slightly."""
+    lock, key_id, tx, chosen = plan["lock"], plan["key_id"], plan["tx"], plan["coins"]
+    ks, leaf = ctx.keystore, lock.leaf("A")
+    spent = [u.as_spent_output() for u in chosen]  # every input's sighash commits to all spent outputs
+    stacks, sigs = [], []
+    for i, u in enumerate(chosen):
+        sig, ctr = p2mr.sign_leaf(ks, key_id, tx, spent, i, leaf, stateless=ctx.stateless,
+                                  note=common.sig_note(lock, "A", u),
+                                  expect_counter=plan["counters"][i] if strict else False)
+        stacks.append([sig])
+        sigs.append(f"input {i}: " + common.describe_sig(key_id, sig, ctr, ks.kind(key_id) == KIND_HYBRID))
+    left = counters_left(ks, key_id)
+    if left <= ROTATE_WARN_LEFT and lock.path == Lock.path_for(ctx.cfg, ctx.cfg.p2mr_wallet):
+        warnings = list(warnings) + [rotate_hint(left)]
+    return common.finish_multi(ctx, lock, tx, chosen, "A", stacks, title=title, signatures=sigs,
+                               labels=plan["labels"], extra=extra, warnings=warnings)
+
+
+def pay(ctx, payments, *, trailing=(), fee_rate=1.0, title="P2MR wallet payment", extra=None, warnings=(),
+        lock=None, coins=None, change=None):
+    """Plan and sign a payment from the P2MR wallet; change returns to the wallet's own P2MR address."""
     for attempt in range(3):
-        chosen = []
-        for coin in coins:
-            chosen.append(coin)
-            counters, sizes = _sig_sizes(ks, key_id, len(chosen), ctx.stateless)
-            draft, _ = common.build_outputs(sum(u.sats for u in chosen) + 10**15, payments, trailing, change, fee=0)
-            tx = common.make_tx(chosen, draft, common.SEQUENCE_RBF)
-            fee = common.fee_for(common.vsize_with_witness(tx, [[s, script_len, cb_len] for s in sizes]), fee_rate)
-            if take_all and len(chosen) < len(coins):
-                continue
-            if sum(u.sats for u in chosen) >= need + fee + common.DUST_LIMIT:
-                break
-        else:
-            total = sum(u.sats for u in coins)
-            raise LockError(f"the P2MR wallet holds {total} sats in {len(coins)} coin(s); "
-                            f"this payment needs {need} + fees")
-        outs, labels = common.build_outputs(sum(u.sats for u in chosen), payments, trailing, change, fee=fee)
-        tx = common.make_tx(chosen, outs, common.SEQUENCE_RBF)
-        spent = [u.as_spent_output() for u in chosen]  # every input's sighash commits to all spent outputs
-        stacks, sigs = [], []
+        plan = plan_pay(ctx, payments, trailing=trailing, fee_rate=fee_rate, lock=lock, coins=coins, change=change)
         try:
-            for i, u in enumerate(chosen):
-                sig, ctr = p2mr.sign_leaf(ks, key_id, tx, spent, i, leaf, stateless=ctx.stateless,
-                                          note=common.sig_note(lock, "A", u), expect_counter=counters[i])
-                stacks.append([sig])
-                sigs.append(f"input {i}: " + common.describe_sig(key_id, sig, ctr, ks.kind(key_id) == KIND_HYBRID))
+            return sign_plan(ctx, plan, title=title, extra=extra, warnings=warnings)
         except CounterMoved:
             if attempt == 2:
                 raise
-            continue  # another process signed with this key; re-plan the fee for the new counters
-        left = counters_left(ks, key_id)
-        if left <= ROTATE_WARN_LEFT and lock.path == Lock.path_for(ctx.cfg, ctx.cfg.p2mr_wallet):
-            warnings = list(warnings) + [rotate_hint(left)]
-        return common.finish_multi(ctx, lock, tx, chosen, "A", stacks, title=title, signatures=sigs, labels=labels,
-                                   extra=extra, warnings=warnings)
+            # another process signed with this key; re-plan the fee for the new counters
 
 
 def fund(ctx, target, sats, fee_rate=1.0):

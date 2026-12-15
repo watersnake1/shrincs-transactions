@@ -617,6 +617,7 @@ All of these were accepted by the SHRINCSnet node and broadcast.
 | `wallet sweep` of stray classical coins (a payment to a bitcoind address) into P2MR | – | [69ea9f31…2d55](https://mempool.shrincsnet.com/tx/69ea9f31685836617e29c37aa7f99205f1b117937aaea026401cc0e4bd5f2d55) |
 | `stx post` (interactive): message from the hybrid vault hyb-id, PQAT text | A | [477caf5b…e2b0](https://mempool.shrincsnet.com/tx/477caf5b1b7ebe83317e968843eec41945ecb2852dba43556e62093de94ae2b0) |
 | `stx post --wallet` (piped stdin): plain-text message from the P2MR wallet | A (wallet) | [e12ce16f…f1cf](https://mempool.shrincsnet.com/tx/e12ce16fd47adf013966d3ab6049420741a28000a5bbe4ac3907132f38edf1cf) |
+| `./pqln open`: Lightning channel (HashCover, 500,000 sats) funded in one tx from the P2MR wallet | A (wallet) | [893e2aa4…63a3](https://mempool.shrincsnet.com/tx/893e2aa4e8a0a119494366912bd64c77dace564841e7e09078ec7816f1cf63a3) |
 
 `stx attest verify` passed on attestations #1, #2 and #3 and on the `stx post` vault message, and `stx multisig verify` passed on both multisig
 spends. Both commands exit with status 1 on a wrong `--expect-vault` or a non-matching transaction.
@@ -704,7 +705,9 @@ Poon-Dryja channels whose outputs are P2MR, signed with SHRINCS. It supports two
 - HashCover (leaf 0xc0, `OP_CHECKSHRINCS`), including secp256k1 and MuSig2 hybrids.
 
 It also supports zero-fee TRUC commitments and splicing. It is included as a git submodule in
-`external/py-pqln`, pinned to commit `9547430`.
+`external/py-pqln`. The submodule points at the fork
+[watersnake1/py-pqln](https://github.com/watersnake1/py-pqln), which is upstream `9547430` plus
+single-transaction channel funding (`openext`/`fundext`, below).
 
 ```bash
 git submodule update --init          # after cloning this repo
@@ -737,13 +740,11 @@ options, so later restarts keep the same proposal. `./pqln stop NAME` stops it, 
 lists every node: whether it is running, its P2MR wallet and balance, and its channels.
 `./pqln node NAME` runs a node in the foreground instead.
 
-**A channel funded from a P2MR output of this repo's wallet.** pqln always funds a channel from
-its node's own P2MR wallet: one P2MR address, confirmed coins only, signed with SHRINCS. So the
-coin moves in two hops, and every output along the way is P2MR:
+**A channel funded directly from this repo's P2MR wallet** takes one transaction, `./pqln open`:
 
 ```
-stx P2MR wallet (leaf 0xc2, SHRINCS) --./pqln fund--> alice's P2MR wallet (leaf 0xc0) --open--> channel funding output (P2MR, 2-of-2)
-                └── change back to the stx wallet                       └── change back to alice's wallet
+stx P2MR wallet coin ──one tx──> channel funding output (P2MR 2-of-2, HashCover)
+        └─ change → stx wallet        closes / sweeps / splice-outs → stx wallet (close_to)
 ```
 
 ```bash
@@ -751,26 +752,43 @@ stx P2MR wallet (leaf 0xc2, SHRINCS) --./pqln fund--> alice's P2MR wallet (leaf 
 ./pqln start bob   --proposal hashcover          # peers on 39745, control on 39746 (same proposal)
 ./pqln cli alice connect 127.0.0.1 39745
 
-./pqln fund alice 2000000 --dry-run              # preview: signs and checks, does not broadcast
-./pqln fund alice 2000000                        # pays alice's P2MR address from the stx wallet
-./pqln status                                    # wait until alice shows the coin confirmed (~150 s)
-
-./pqln cli alice open <bob node_id> 1000000      # funding tx spends alice's P2MR coin into the channel
-./pqln cli bob invoice 100000000                 # msat
+./pqln open alice <bob node_id> 500000 --dry-run # preview: coin, fee, change; nothing negotiated or signed
+./pqln open alice <bob node_id> 500000           # funds the channel from the stx wallet in one tx
+./pqln cli alice listchannels                    # NORMAL after 1 confirmation
+./pqln cli bob invoice 10000000                  # msat
 ./pqln cli alice pay <invoice>
-./pqln cli alice close <channel_id> pqc          # closing outputs pay back to each node's P2MR wallet
+./pqln cli alice close <channel_id> pqc          # alice's balance pays back to the stx wallet
 ```
 
-**After a close,** the coins sit in alice's pqln P2MR wallet. Closes, sweeps and splice-outs all
-pay the node's own wallet, so the coins can fund further channels from there. pqln has no send
-command, though, so nothing moves them back to the `stx` wallet: fund the node with only what you
-mean to keep in Lightning.
+`./pqln open` works in four steps. The funding transaction is only signed after both commitments
+exist, so the coins can never be stranded in a channel that cannot be closed:
+
+1. **Preview.** It plans the payment against a stand-in P2MR output of the same size. This checks
+   the coins and the fee, and signs nothing.
+2. **`openext`.** The nodes negotiate the channel, and alice returns its funding address.
+   `close_to` is set to the stx wallet's P2MR output, so this channel's cooperative close, sweeps
+   and splice-outs pay back to the stx wallet.
+3. **`fundext`.** It plans the real payment to that address. Alice receives the unsigned
+   transaction and checks it pays the exact amount from witness inputs only, so its txid cannot
+   change. The nodes then exchange commitment signatures for that txid.
+4. **Sign and broadcast.** The stx wallet signs the transaction with its SHRINCS key (one counter),
+   checks it with `testmempoolaccept` and broadcasts it.
+
+`--close-to node` leaves closes paying alice's own pqln wallet, and `--close-to tb1z…` pays
+another P2MR address. If anything fails before step 4, nothing is signed: the channel is
+abandoned, and the coin stays in the stx wallet.
+
+**Funding through the node's wallet instead** takes two transactions. `./pqln fund alice SATS`
+pays alice's P2MR address from the stx wallet. Once that coin has confirmed,
+`./pqln cli alice open <bob node_id> SATS` opens a channel from it. Closes of such a channel pay
+alice's pqln wallet, and pqln has no command to send coins from there.
 
 **py-pqln's own tests** run on a private regtest chain with the bundle's `bitcoind`:
 
 ```bash
 ./pqln run tests/e2e_hashcover_regtest.py --pq-wallet
 ./pqln run tests/e2e_regtest.py
+./pqln run tests/e2e_external_funding_regtest.py  # openext / fundext / close_to (the fork's addition)
 ./pqln run tools/compare_proposals.py
 ```
 
@@ -780,10 +798,17 @@ mean to keep in Lightning.
   never copy it back over a newer one.
 - Its README lists what it does not implement: channel re-establishment, gossip, BOLT 11, and an
   encrypted transport. Use test coins only.
-- Update the pinned version with
-  `git -C external/py-pqln fetch && git -C external/py-pqln checkout <commit>`, then commit the new
-  submodule pointer. If a newer pqln needs a newer node, re-vendor the framework at that node's
-  commit (`scripts/vendor_test_framework.sh <commit>`).
+- **To take upstream changes,** merge ZeusLN's `master` into the fork, push the fork, and then
+  commit the new submodule pointer here:
+
+  ```bash
+  git -C external/py-pqln pull https://github.com/ZeusLN/py-pqln master
+  git -C external/py-pqln push
+  git add external/py-pqln
+  ```
+
+  If a newer pqln needs a newer node, re-vendor the framework at that node's commit with
+  `scripts/vendor_test_framework.sh <commit>`.
 
 ## 16. References
 
