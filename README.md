@@ -732,20 +732,39 @@ imports the test framework from `test/functional`, and its regtest tests start `
 Any `pqln.node` option you pass overrides these defaults. For example, `--proposal hashcover`,
 `--truc` or `--feerate 3`. The default proposal is `dual-leaf`.
 
-**A channel between two local nodes**, each command run in its own terminal:
+**Running nodes.** `./pqln start NAME [options]` runs a node in the background and saves its
+options, so later restarts keep the same proposal. `./pqln stop NAME` stops it, and `./pqln status`
+lists every node: whether it is running, its P2MR wallet and balance, and its channels.
+`./pqln node NAME` runs a node in the foreground instead.
+
+**A channel funded from a P2MR output of this repo's wallet.** pqln always funds a channel from
+its node's own P2MR wallet: one P2MR address, confirmed coins only, signed with SHRINCS. So the
+coin moves in two hops, and every output along the way is P2MR:
+
+```
+stx P2MR wallet (leaf 0xc2, SHRINCS) --./pqln fund--> alice's P2MR wallet (leaf 0xc0) --open--> channel funding output (P2MR, 2-of-2)
+                └── change back to the stx wallet                       └── change back to alice's wallet
+```
 
 ```bash
-./pqln node alice --proposal hashcover          # peers on 39735, control on 39736
-./pqln node bob   --proposal hashcover          # peers on 39745, control on 39746
-
-./pqln fund alice 2000000                       # alice's P2MR address, paid from this repo's P2MR wallet
-# wait one block: pqln's wallet counts only confirmed coins
+./pqln start alice --proposal hashcover          # peers on 39735, control on 39736
+./pqln start bob   --proposal hashcover          # peers on 39745, control on 39746 (same proposal)
 ./pqln cli alice connect 127.0.0.1 39745
-./pqln cli alice open <bob node_id> 1000000     # node_id from: ./pqln cli bob getinfo
-./pqln cli bob invoice 100000000                # msat
+
+./pqln fund alice 2000000 --dry-run              # preview: signs and checks, does not broadcast
+./pqln fund alice 2000000                        # pays alice's P2MR address from the stx wallet
+./pqln status                                    # wait until alice shows the coin confirmed (~150 s)
+
+./pqln cli alice open <bob node_id> 1000000      # funding tx spends alice's P2MR coin into the channel
+./pqln cli bob invoice 100000000                 # msat
 ./pqln cli alice pay <invoice>
-./pqln cli alice close <channel_id> pqc         # or forceclose
+./pqln cli alice close <channel_id> pqc          # closing outputs pay back to each node's P2MR wallet
 ```
+
+**After a close,** the coins sit in alice's pqln P2MR wallet. Closes, sweeps and splice-outs all
+pay the node's own wallet, so the coins can fund further channels from there. pqln has no send
+command, though, so nothing moves them back to the `stx` wallet: fund the node with only what you
+mean to keep in Lightning.
 
 **py-pqln's own tests** run on a private regtest chain with the bundle's `bitcoind`:
 
