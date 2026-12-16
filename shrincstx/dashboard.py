@@ -1,9 +1,13 @@
 """Terminal dashboard (curses): the P2MR wallet, every P2MR output this repo holds, classical outputs in
 bitcoind's bridge wallet, balances, addresses, and the pqln Lightning nodes and channels.
 
-  ./stx dash                 interactive: 1-5 or Tab switch view, Up/Down select, r refresh, q quit
+  ./stx dash                 interactive: 1-7 or Tab switch view, Up/Down select, r refresh, q quit
   ./stx dash --once          print one snapshot as text and exit
   ./stx --json dash --once   the snapshot as JSON
+
+Actions (each asks for its input, shows exactly what it will do and waits for a yes):
+  n new wallet   a new address   s send   p create PSBT   i import PSBT   o open channel
+  c close channel   w withdraw a node's wallet   Enter: actions for the selected row   m: all actions
 
 Everything comes from the local node: one scantxoutset over every P2MR address we own (confirmed coins),
 gettxout for recorded but unconfirmed ones, listunspent for bitcoind's classical wallet, and the pqln
@@ -19,12 +23,14 @@ import time
 from decimal import Decimal
 
 from . import pqln as pqln_mod
+from . import actions as actions_mod
+from . import pqwallet, psbt, report
 from .keystore import KeystoreError
 from .locks import common
 from .locks.common import LockError
 from .node import NodeError
 
-VIEWS = ["Overview", "P2MR outputs", "Classical outputs", "Lightning", "Addresses"]
+VIEWS = ["Overview", "Wallets", "P2MR outputs", "Classical outputs", "Lightning", "Addresses", "PSBTs"]
 LN_LIVE_STATES = ("OPENING", "AWAITING_FUNDING", "NORMAL", "SPLICING", "SHUTDOWN", "CLOSING")
 
 
@@ -85,6 +91,8 @@ class Collector:
         locks = self._try(errors, "locks", lambda: common.all_locks(cfg), []) or []
         wallet = next((lk for lk in locks if lk.name == cfg.p2mr_wallet), None)
         snap["wallet"] = self._wallet_info(wallet, errors)
+        self.by_key = {lk.key_id("main"): lk for lk in locks if lk.type == pqwallet.LOCK_TYPE}
+        self.wallet_spks = {lk.spk.hex(): lk for lk in locks if lk.type in common.WALLET_TYPES}
         lightning = self._lightning(errors)
         snap["lightning"] = lightning
 
@@ -103,6 +111,8 @@ class Collector:
 
         snap["classical"] = self._classical(errors)
         snap["addresses"] = self._addresses(locks, wallet, lightning, coins, errors)
+        snap["wallets"] = self._wallets(locks, coins, errors)
+        snap["psbts"] = self._psbts(errors)
         snap["balances"] = self._balances(snap)
 
         if snap["classical"]:
@@ -135,14 +145,23 @@ class Collector:
 
     def _lock_owner(self, lk, wallet):
         ks = self.ctx.keystore
-        name, wname = lk.name, self.ctx.cfg.p2mr_wallet
-        if lk.type == "p2mr-wallet":
-            if name == wname:
-                kind, group = "P2MR wallet", "wallet"
-            elif name == f"{wname}.next":
+        name = lk.name
+        wallet_of = None
+        if lk.type == pqwallet.LOCK_TYPE:
+            if pqwallet.is_active_wallet(lk):
+                kind, group, wallet_of = "P2MR wallet", "wallet", name
+            elif name.endswith(".next"):
                 kind, group = "prepared rotation", "retired"
             else:
                 kind, group = "retired wallet", "retired"
+        elif lk.type == pqwallet.ADDR_TYPE:
+            parent = getattr(self, "by_key", {}).get(lk.key_id("main"))
+            idx = lk.data["params"].get("index")
+            if parent is not None and pqwallet.is_active_wallet(parent):
+                name, kind, group, wallet_of = parent.name, f"wallet address #{idx}", "wallet", parent.name
+            else:
+                name = parent.name if parent is not None else lk.data["params"].get("wallet", lk.name)
+                kind, group = f"retired address #{idx}", "retired"
         else:
             kind, group = lk.type, "lock"
         details = [f"{n}: {v['role']}  [{v['asm']}]" for n, v in lk.data["leaves"].items()]
@@ -155,8 +174,10 @@ class Collector:
                 details.append(f"key {role}: {key_id}, next counter {nc if nc is not None else 'stateless only'}")
             except (KeystoreError, KeyError):
                 details.append(f"key {role}: {key_id} (not in this keystore)")
+        if lk.type == pqwallet.ADDR_TYPE and lk.data["params"].get("label"):
+            details.insert(0, f"label: {lk.data['params']['label']}")
         return {"name": name, "kind": kind, "group": group, "recovery_blocks": lk.data.get("recovery_blocks"),
-                "lock_file": lk.path, "details": details,
+                "lock_file": lk.path, "details": details, "wallet": wallet_of,
                 "fundings": [(f["txid"], f["vout"]) for f in lk.data.get("fundings", []) if f.get("vout") is not None]}
 
     def _scan(self, owners, locks, height, errors):
@@ -204,6 +225,7 @@ class Collector:
         else:
             status = "spendable (A)" if own["group"] != "lightning" else "spendable"
         return {"name": own["name"], "kind": own["kind"], "group": own["group"], "address": addr,
+                "wallet": own.get("wallet"),
                 "outpoint": f"{txid}:{vout}", "sats": sats, "conf": conf, "status": status,
                 "details": own.get("details", []) + ([f"leaf B (recovery) after {rb} confirmations: "
                                                       f"{'open' if conf >= rb else f'{rb - conf} more block(s)'}"]
@@ -290,14 +312,13 @@ class Collector:
                 c["_node"] = name
             channels += chans
             nodes.append(n)
-        wallet_spk = None
-        try:
-            wallet_spk = common.wallet_lock(self.ctx).spk.hex()
-        except LockError:
-            pass
+        spks = getattr(self, "wallet_spks", {})
         out = []
         for c in channels:
             close_to = self._close_to(c["_node"], c["channel_id"])
+            ours = spks.get(close_to or "")
+            if ours is not None and ours.type == pqwallet.ADDR_TYPE:
+                ours = self.by_key.get(ours.key_id("main"), ours)
             out.append({
                 "node": c["_node"], "peer": ids.get(c.get("peer_id"), (c.get("peer_id") or "?")[:12] + "…"),
                 "channel_id": c["channel_id"], "state": c.get("state"), "proposal": c.get("proposal"),
@@ -305,8 +326,10 @@ class Collector:
                 "remote": (c.get("remote_msat") or 0) // 1000, "htlcs": len(c.get("htlcs") or []),
                 "funding": c.get("funding"),
                 "funding_source": c.get("funding_source") or ("peer" if c.get("is_opener") is False else "?"),
-                "close_to": ("the stx P2MR wallet" if close_to and close_to == wallet_spk
+                "close_to": (f"P2MR wallet ({ours.name})" if ours is not None
                              else close_to or f"{c['_node']}'s pqln wallet"),
+                "close_to_wallet": ours.name if ours is not None else None,
+                "peer_id": c.get("peer_id"),
                 "closing_txid": c.get("closing_txid"),
             })
         for n in nodes:
@@ -358,6 +381,43 @@ class Collector:
                          "note": f"received {_sats(r['amount']):,} sats in total" if r.get("amount") else "unused"})
         return rows
 
+    def _wallets(self, locks, coins, errors):
+        ks, out = self.ctx.keystore, []
+        for w in pqwallet.wallets(self.ctx, locks):
+            mine = [c for c in coins if c.get("wallet") == w.name]
+            main = w.key_id("main")
+            out.append({
+                "name": w.name, "default": w.name == self.ctx.cfg.p2mr_wallet, "address": w.address,
+                "kind": self._try(errors, "keystore", lambda: ks.kind(main), "?"), "main_key": main,
+                "backup_key": w.key_id("backup"), "recovery_blocks": w.data["recovery_blocks"],
+                "generation": w.data["params"].get("generation", 1),
+                "counters_left": self._try(errors, "keystore", lambda: pqwallet.counters_left(ks, main)),
+                "addresses": [(lk.address, lk.data["params"].get("index", 0), lk.data["params"].get("label", ""))
+                              for lk in pqwallet.addresses(self.ctx, w, locks)],
+                "confirmed": sum(c["sats"] for c in mine if c["conf"] > 0),
+                "unconfirmed": sum(c["sats"] for c in mine if c["conf"] == 0),
+                "coins": len(mine),
+            })
+        return out
+
+    def _psbts(self, errors):
+        out = []
+        for path, ps in self._try(errors, "psbts", lambda: psbt.list_files(self.ctx.cfg), []) or []:
+            row = {"file": path, "name": os.path.basename(path)}
+            if isinstance(ps, str):
+                row.update(status=ps, txid="", inputs=0, outputs=0, out_sats=0, fee=None, wallet="", lines=[ps])
+            else:
+                try:
+                    d = psbt.describe(self.ctx, ps, check_node=False)
+                    lines = psbt.lines(d)
+                except Exception as e:  # noqa: BLE001  (a foreign PSBT must not break the dashboard)
+                    d, lines = {"fee": None}, [f"cannot describe: {e}"]
+                row.update(status=ps.status(), txid=ps.txid, inputs=len(ps.tx.vin), outputs=len(ps.tx.vout),
+                           out_sats=sum(o.nValue for o in ps.tx.vout), fee=d.get("fee"),
+                           wallet=ps.meta.get("wallet", ""), lines=lines)
+            out.append(row)
+        return out
+
     @staticmethod
     def _balances(snap):
         def total(group, conf=None):
@@ -384,6 +444,34 @@ class Collector:
 # ---------------------------------------------------------------------------
 def table(snap, view):
     """(columns, rows, details_fn) for a list view. columns: [(title, width, align)]; rows: list of lists."""
+    if view == "Wallets":
+        cols = [("Wallet", 18, "<"), ("Key", 7, "<"), ("Confirmed", 14, ">"), ("Unconf.", 11, ">"), ("Coins", 5, ">"),
+                ("Sigs left", 9, ">"), ("Addr", 4, ">"), ("Address", 64, "<")]
+        items = snap.get("wallets", [])
+        rows = [[w["name"] + (" *" if w["default"] else ""), w["kind"], _fmt(w["confirmed"]), _fmt(w["unconfirmed"]),
+                 str(w["coins"]), str(w["counters_left"]), str(len(w["addresses"])), w["address"]] for w in items]
+
+        def det(i):
+            w = items[i]
+            out = [f"P2MR wallet {w['name']}{' (default)' if w['default'] else ''}: "
+                   f"{w['confirmed']:,} sats confirmed, {w['unconfirmed']:,} unconfirmed, in {w['coins']} coin(s)",
+                   f"leaf A: {w['main_key']} ({w['kind']}), {w['counters_left']} stateful signature(s) left, "
+                   f"generation {w['generation']}",
+                   f"leaf B: {w['backup_key']} after {w['recovery_blocks']} blocks"]
+            for addr, idx, label in w["addresses"]:
+                out.append(f"  #{idx} {addr}" + (f"  ({label})" if label else "") + ("  main" if idx == 0 else ""))
+            return out
+        return cols, rows, det, items
+    if view == "PSBTs":
+        cols = [("File", 30, "<"), ("Status", 20, ">"), ("In", 3, ">"), ("Out", 3, ">"), ("Paid out", 14, ">"),
+                ("Fee", 8, ">"), ("Wallet", 12, "<"), ("Txid", 66, "<")]
+        items = snap.get("psbts", [])
+        rows = [[r["name"], r["status"], str(r["inputs"]), str(r["outputs"]), _fmt(r["out_sats"]),
+                 _fmt(r["fee"]) if r["fee"] is not None else "?", r["wallet"], r["txid"]] for r in items]
+
+        def det(i):
+            return items[i]["lines"]
+        return cols, rows, det, items
     if view == "P2MR outputs":
         cols = [("Owner", 22, "<"), ("Kind", 17, "<"), ("Sats", 14, ">"), ("Conf", 6, ">"),
                 ("Status", 32, "<"), ("Outpoint", 70, "<")]
@@ -421,7 +509,7 @@ def table(snap, view):
                     f"{c['node']} <-> {c['peer']}: {c['state']}, capacity {c['capacity']:,} sats, "
                     f"local {c['local']:,} / remote {c['remote']:,}, {c['htlcs']} pending HTLC(s)",
                     f"funding  {c['funding']} (from {c['funding_source']})", f"closes pay {c['close_to']}",
-                    f"close: ./pqln cli {c['node']} close {c['channel_id']} pqc"]
+                    f"close: c (or ./pqln close {c['node']} {c['channel_id'][:16]} [--to WALLET])"]
         return cols, rows, det, items
     if view == "Addresses":
         cols = [("Role", 30, "<"), ("Kind", 7, "<"), ("PQ", 3, "<"), ("Holding", 14, ">"), ("Address", 64, "<")]
@@ -445,8 +533,8 @@ def overview_lines(snap):
 
     def row(label, v, style=None):
         L.append((f"  {label:<38}{v:>16,}", style))
-    row("P2MR wallet, confirmed", b["p2mr_wallet_confirmed"], "good")
-    row("P2MR wallet, unconfirmed", b["p2mr_wallet_unconfirmed"])
+    row("P2MR wallets, confirmed", b["p2mr_wallet_confirmed"], "good")
+    row("P2MR wallets, unconfirmed", b["p2mr_wallet_unconfirmed"])
     row("other P2MR locks (pwlock/attest/multisig)", b["locks"])
     row("retired wallets", b["retired_wallets"], "warn" if b["retired_wallets"] else None)
     row("pqln node wallets (P2MR)", b["pqln_wallets"])
@@ -462,8 +550,15 @@ def overview_lines(snap):
         L.append((f"  generation  {w['generation']}, key {w['main_key']} ({w['kind']}), "
                   f"{w['counters_left']} stateful signature(s) left", "warn" if (w['counters_left'] or 0) <= 10 else None))
         L.append((f"  recovery    leaf B: {w['backup_key']} after {w['recovery_blocks']} blocks", None))
-        n = sum(1 for c in snap["p2mr"] if c["group"] == "wallet")
+        n = sum(1 for c in snap["p2mr"] if c.get("wallet") == w["name"])
         L.append((f"  coins       {n}", None))
+        L.append(("", None))
+    others = [x for x in snap.get("wallets", []) if not x["default"]]
+    if others:
+        L.append(("Other P2MR wallets", "head"))
+        for x in others:
+            L.append((f"  {x['name']:<16}{x['confirmed'] + x['unconfirmed']:>16,} sats  {x['coins']} coin(s), "
+                      f"{x['counters_left']} signature(s) left  {x['address']}", None))
         L.append(("", None))
     ln = snap["lightning"]
     L.append(("Lightning (pqln)", "head"))
@@ -503,11 +598,128 @@ def render_text(snap):
 
 
 # ---------------------------------------------------------------------------
+# Modals: forms, confirmations, results and menus drawn over the views
+# ---------------------------------------------------------------------------
+KEY_ENTER = (10, 13, curses.KEY_ENTER)
+KEY_BACK = (curses.KEY_BACKSPACE, 127, 8)
+KEY_ESC = 27
+
+
+class Modal:
+    """Something the user must answer. A worker thread waits on `done`; a menu opened by a key press
+    runs `callback` (on the UI thread) instead."""
+
+    def __init__(self, title):
+        self.title = title
+        self.result = None
+        self.done = threading.Event()
+        self.callback = None
+
+    def finish(self, result):
+        self.result = result
+        self.done.set()
+        if self.callback:
+            self.callback(result)
+
+
+class TextModal(Modal):
+    def __init__(self, title, lines, confirm=False, style=None):
+        super().__init__(title)
+        self.lines = [str(x) for x in lines] or [""]
+        self.confirm = confirm
+        self.style = style
+        self.top = 0
+
+    def footer(self):
+        return " y confirm   n/Esc cancel   ↑↓ PgUp/PgDn scroll " if self.confirm else \
+            " Enter/Esc close   ↑↓ PgUp/PgDn scroll "
+
+    def handle(self, k, page):
+        if k in (curses.KEY_DOWN, ord("j")):
+            self.top = min(self.top + 1, max(0, len(self.lines) - page))
+        elif k in (curses.KEY_UP, ord("k")):
+            self.top = max(0, self.top - 1)
+        elif k == curses.KEY_NPAGE:
+            self.top = min(self.top + page, max(0, len(self.lines) - page))
+        elif k == curses.KEY_PPAGE:
+            self.top = max(0, self.top - page)
+        elif self.confirm and k in (ord("y"), ord("Y")):
+            return True, True
+        elif self.confirm and k in (ord("n"), ord("N"), KEY_ESC, ord("q")):
+            return True, False
+        elif not self.confirm and (k in KEY_ENTER or k in (KEY_ESC, ord("q"), ord(" "))):
+            return True, None
+        return None
+
+
+class MenuModal(Modal):
+    def __init__(self, title, options):
+        super().__init__(title)
+        self.options = options  # [(label, value)]
+        self.sel = 0
+
+    def footer(self):
+        return " ↑↓ choose   Enter run   Esc cancel "
+
+    def handle(self, k, page):
+        if k in (curses.KEY_DOWN, ord("j"), 9):
+            self.sel = (self.sel + 1) % len(self.options)
+        elif k in (curses.KEY_UP, ord("k"), curses.KEY_BTAB):
+            self.sel = (self.sel - 1) % len(self.options)
+        elif k in KEY_ENTER:
+            return True, self.options[self.sel][1]
+        elif k in (KEY_ESC, ord("q")):
+            return True, None
+        return None
+
+
+class FormModal(Modal):
+    def __init__(self, title, fields, values, error=None, intro=()):
+        super().__init__(title)
+        self.fields = fields
+        self.values = {f.key: str(values.get(f.key, f.default) if values.get(f.key) is not None else "")
+                       for f in fields}
+        self.error = error
+        self.intro = list(intro)
+        self.idx = 0
+
+    def footer(self):
+        return " Enter next / submit on the last field   Tab ↑↓ move   ←→ change choice   Esc cancel "
+
+    def handle(self, k, page):
+        f = self.fields[self.idx]
+        if k == KEY_ESC:
+            return True, None
+        if k in KEY_ENTER:
+            if self.idx == len(self.fields) - 1:
+                return True, dict(self.values)
+            self.idx += 1
+        elif k in (9, curses.KEY_DOWN):
+            self.idx = (self.idx + 1) % len(self.fields)
+        elif k in (curses.KEY_BTAB, curses.KEY_UP):
+            self.idx = (self.idx - 1) % len(self.fields)
+        elif f.kind == "choice":
+            keys = [v for v, _ in f.choices]
+            if k in (curses.KEY_RIGHT, curses.KEY_LEFT, ord(" ")) and keys:
+                i = keys.index(self.values[f.key]) if self.values[f.key] in keys else 0
+                self.values[f.key] = keys[(i + (-1 if k == curses.KEY_LEFT else 1)) % len(keys)]
+        elif k in KEY_BACK:
+            self.values[f.key] = self.values[f.key][:-1]
+        elif k == 21:  # Ctrl-U clears the field
+            self.values[f.key] = ""
+        elif 32 <= k < 0x110000 and k not in (curses.KEY_LEFT, curses.KEY_RIGHT) and k < curses.KEY_MIN:
+            self.values[f.key] += chr(k)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # curses UI
 # ---------------------------------------------------------------------------
 class Dashboard:
     def __init__(self, ctx, interval=60):
+        self.ctx = ctx
         self.collector = Collector(ctx)
+        self.actions = actions_mod.Actions(ctx, self)
         self.interval = interval
         self.snap = None
         self.busy = False
@@ -515,9 +727,154 @@ class Dashboard:
         self.view = 0
         self.sel = {v: 0 for v in VIEWS}
         self.top = {v: 0 for v in VIEWS}
+        self.modal = None
+        self.task = None       # name of the running action
+        self.task_text = ""
+        self.flash = ("", 0.0)
         self._lock = threading.Lock()
         self._wake = threading.Event()
 
+    # -- the io interface of actions.Actions (called from the worker thread) --
+    def _wait(self, modal):
+        self.modal = modal
+        modal.done.wait()
+        return modal.result
+
+    def form(self, title, fields, values=None, error=None, intro=()):
+        return self._wait(FormModal(title, fields, values or {}, error, intro))
+
+    def confirm(self, title, lines):
+        return bool(self._wait(TextModal(title, lines, confirm=True)))
+
+    def show(self, title, lines, style=None):
+        self._wait(TextModal(title, lines, style=style))
+
+    def progress(self, text):
+        self.task_text = text
+
+    # -- running actions --
+    def _start(self, label, fn, *args):
+        if self.task:
+            self._say(f"busy: {self.task}")
+            return
+        self.task, self.task_text = label, "…"
+        threading.Thread(target=self._worker, args=(label, fn, args), daemon=True).start()
+
+    def _worker(self, label, fn, args):
+        try:
+            res = fn(*args)
+            if res:
+                self.show(res.get("title", label), report.lines(res), style="good")
+        except actions_mod.Cancelled:
+            self._say(f"{label}: cancelled")
+        except Exception as e:  # noqa: BLE001  (show every failure; the UI keeps running)
+            self.show(f"{label} failed", [f"{type(e).__name__}: {e}"], style="bad")
+        finally:
+            self.task, self.task_text = None, ""
+            self._wake.set()  # refresh: balances, channels and PSBTs changed
+
+    def _say(self, text):
+        self.flash = (text, time.time())
+
+    # -- what the keys act on --
+    def _current(self):
+        with self._lock:
+            snap = self.snap
+        view = VIEWS[self.view]
+        if snap is None or view == "Overview":
+            return view, None
+        _, rows, _, items = table(snap, view)
+        if not rows:
+            return view, None
+        return view, items[min(self.sel[view], len(items) - 1)]
+
+    def _wallet_hint(self):
+        view, item = self._current()
+        if item is None:
+            return None
+        if view == "Wallets":
+            return item["name"]
+        if view == "P2MR outputs":
+            return item.get("wallet")
+        return None
+
+    def _channel(self):
+        view, item = self._current()
+        return item if view == "Lightning" else None
+
+    def _global_menu(self):
+        A, w = self.actions, self._wallet_hint()
+        opts = [("n  New quantum-safe wallet", ("new wallet", A.new_wallet)),
+                ("a  New receive address", ("new address", A.new_address, w)),
+                ("s  Send (sign and broadcast now)", ("send", A.send, w)),
+                ("p  Create a PSBT (sign later)", ("create PSBT", A.psbt_create, w)),
+                ("i  Import a PSBT", ("import PSBT", A.psbt_import)),
+                ("o  Open a Lightning channel", ("open channel", A.ln_open)),
+                ("w  Move a node's wallet coins to a P2MR wallet", ("withdraw", A.ln_withdraw)),
+                ("   Sweep classical coins into a P2MR wallet", ("sweep", A.sweep_classical))]
+        ch = self._channel()
+        if ch:
+            opts.insert(6, ("c  Close the selected channel", ("close channel", A.ln_close, ch)))
+        return opts
+
+    def _context_menu(self):
+        view, item = self._current()
+        A = self.actions
+        if item is None:
+            return "Actions", self._global_menu()
+        if view == "PSBTs":
+            p = item["file"]
+            opts = [("Show (with base64)", ("show PSBT", A.psbt_show, p))]
+            if item["status"] not in ("broadcast", "ready to broadcast"):
+                opts.append(("Sign with this keystore", ("sign PSBT", A.psbt_sign, p)))
+            if item["status"] == "ready to broadcast":
+                opts.append(("Broadcast", ("broadcast PSBT", A.psbt_broadcast, p)))
+            opts.append(("Delete the file", ("delete PSBT", A.psbt_delete, p)))
+            return f"PSBT {item['name']}", opts
+        if view == "Lightning":
+            return f"Channel {item['channel_id'][:16]}…", [
+                ("Close (cooperative or force; choose where the funds go)", ("close channel", A.ln_close, item)),
+                ("Open another channel", ("open channel", A.ln_open, item["node"])),
+                (f"Move node {item['node']}'s wallet coins to a P2MR wallet", ("withdraw", A.ln_withdraw, item["node"]))]
+        if view == "Classical outputs":
+            return "Classical outputs", [("Sweep them into a P2MR wallet", ("sweep", A.sweep_classical))]
+        w = self._wallet_hint()
+        if w:
+            return f"Wallet {w}", [("Send (sign and broadcast now)", ("send", A.send, w)),
+                                   ("Create a PSBT", ("create PSBT", A.psbt_create, w)),
+                                   ("New receive address", ("new address", A.new_address, w))]
+        return "Actions", self._global_menu()
+
+    def _menu(self, title, options):
+        m = MenuModal(title, options)
+        m.callback = lambda v: v and self._start(v[0], *v[1:])
+        self.modal = m
+
+    def _hotkey(self, k):
+        A, w = self.actions, self._wallet_hint()
+        keys = {ord("n"): ("new wallet", A.new_wallet), ord("a"): ("new address", A.new_address, w),
+                ord("s"): ("send", A.send, w), ord("p"): ("create PSBT", A.psbt_create, w),
+                ord("i"): ("import PSBT", A.psbt_import), ord("o"): ("open channel", A.ln_open),
+                ord("w"): ("withdraw", A.ln_withdraw)}
+        if k in keys:
+            self._start(keys[k][0], *keys[k][1:])
+            return True
+        if k == ord("c"):
+            ch = self._channel()
+            if ch:
+                self._start("close channel", A.ln_close, ch)
+            else:
+                self._say("select a channel in the Lightning view (5) first")
+            return True
+        if k in KEY_ENTER:
+            self._menu(*self._context_menu())
+            return True
+        if k == ord("m"):
+            self._menu("Actions", self._global_menu())
+            return True
+        return False
+
+    # -- main loop --
     def _refresher(self):
         while True:
             self.busy = True
@@ -532,6 +889,7 @@ class Dashboard:
             self._wake.clear()
 
     def run(self):
+        os.environ.setdefault("ESCDELAY", "25")  # Esc closes a form at once
         threading.Thread(target=self._refresher, daemon=True).start()
         curses.wrapper(self._main)
 
@@ -559,11 +917,25 @@ class Dashboard:
     def _main(self, scr):
         curses.curs_set(0)
         self._colors()
-        scr.timeout(400)
+        scr.timeout(250)
+        scr.keypad(True)
         while True:
             self._draw(scr)
             k = scr.getch()
-            if k in (ord("q"), 27):
+            if k == -1:
+                continue
+            m = self.modal
+            if m is not None:
+                h, _ = scr.getmaxyx()
+                r = m.handle(k, max(1, h - 10))
+                if r:
+                    self.modal = None
+                    m.finish(r[1])
+                continue
+            if k == ord("q"):
+                if self.task:
+                    self._say(f"{self.task} is running; wait for it to finish (Ctrl-C quits anyway)")
+                    continue
                 return
             if k in (ord("r"), ord("R")):
                 self._wake.set()
@@ -581,6 +953,20 @@ class Dashboard:
                 self.sel[VIEWS[self.view]] += 10
             elif k == curses.KEY_PPAGE:
                 self.sel[VIEWS[self.view]] = max(0, self.sel[VIEWS[self.view]] - 10)
+            elif self.task:
+                self._say(f"busy: {self.task}")
+            else:
+                self._hotkey(k)
+
+    FOOTERS = {
+        "Wallets": "n new wallet  a address  s send  p PSBT",
+        "P2MR outputs": "s send  p PSBT  a address",
+        "Classical outputs": "Enter sweep into P2MR",
+        "Lightning": "o open  c close  w withdraw node wallet",
+        "Addresses": "a new address  n new wallet",
+        "PSBTs": "p create  i import  Enter sign/broadcast",
+        "Overview": "n wallet  a address  s send  p PSBT  o channel",
+    }
 
     def _draw(self, scr):
         scr.erase()
@@ -597,30 +983,93 @@ class Dashboard:
             label = f" {i + 1} {v} "
             self._put(scr, 1, x, label, curses.A_REVERSE | curses.A_BOLD if i == self.view else curses.A_NORMAL)
             x += len(label) + 1
-        keys = " 1-5/Tab view  ↑↓ select  PgUp/PgDn  r refresh  q quit "
+        view = VIEWS[self.view]
+        keys = f" {self.FOOTERS.get(view, '')}  │  Enter actions  m menu  Tab view  r refresh  q quit "
         self._put(scr, h - 1, 0, keys.ljust(w), curses.A_REVERSE)
+        text, at = self.flash
+        if text and time.time() - at < 5:
+            self._put(scr, h - 2, 1, f" {text} ", self.style["warn"] | curses.A_REVERSE)
         if self.error:
             self._put(scr, 3, 2, f"error: {self.error}", self.style["bad"])
         if snap is None:
             self._put(scr, 4, 2, "collecting from the node… (the first scan can take a few seconds)", self.style["dim"])
-            scr.refresh()
-            return
-        view = VIEWS[self.view]
-        if view == "Overview":
-            for i, (text, style) in enumerate(overview_lines(snap)[: h - 4]):
-                self._put(scr, 3 + i, 2, text, self.style.get(style, 0))
+        elif view == "Overview":
+            for i, (t, style) in enumerate(overview_lines(snap)[: h - 5]):
+                self._put(scr, 3 + i, 2, t, self.style.get(style, 0))
         else:
             self._draw_table(scr, snap, view, h, w)
+        if self.modal is not None:
+            self._draw_modal(scr, self.modal, h, w)
+        elif self.task:
+            spin = "|/-\\"[int(time.time() * 4) % 4]
+            self._box(scr, h, w, f"{self.task} {spin}", [(self.task_text or "working…", 0)],
+                      " please wait ", width=min(w - 4, max(50, len(self.task_text) + 6)))
         scr.refresh()
+
+    # -- modal drawing --
+    def _box(self, scr, h, w, title, body, footer, width=None, attr_title=None):
+        bw = max(20, min(width or (w - 4), w - 2))
+        bh = min(h - 2, len(body) + 4)
+        y0, x0 = max(1, (h - bh) // 2), max(0, (w - bw) // 2)
+        for y in range(bh):
+            self._put(scr, y0 + y, x0, " " * bw, 0)
+        self._put(scr, y0, x0, "┌" + "─" * (bw - 2) + "┐", 0)
+        self._put(scr, y0, x0 + 2, f" {title} "[: bw - 4], attr_title or self.style["head"])
+        for y in range(1, bh - 1):
+            self._put(scr, y0 + y, x0, "│", 0)
+            self._put(scr, y0 + y, x0 + bw - 1, "│", 0)
+        self._put(scr, y0 + bh - 1, x0, "└" + "─" * (bw - 2) + "┘", 0)
+        self._put(scr, y0 + bh - 1, x0 + 2, footer[: bw - 4], curses.A_REVERSE)
+        for i, (text, attr) in enumerate(body[: bh - 4]):
+            self._put(scr, y0 + 2 + i, x0 + 2, str(text)[: bw - 4], attr)
+        return y0, x0, bw, bh
+
+    def _draw_modal(self, scr, m, h, w):
+        if isinstance(m, TextModal):
+            page = max(1, h - 10)
+            body = [(t, 0) for t in m.lines[m.top: m.top + page]]
+            if len(m.lines) > page:
+                body.append((f"  … lines {m.top + 1}-{min(m.top + page, len(m.lines))} of {len(m.lines)}",
+                             self.style["dim"]))
+            width = max(len(t) for t in m.lines[:200]) + 6
+            st = self.style.get(m.style) if m.style else None
+            self._box(scr, h, w, m.title, body, m.footer(), width=max(60, width), attr_title=st)
+        elif isinstance(m, MenuModal):
+            body = [(f" {label} ", curses.A_REVERSE if i == m.sel else 0) for i, (label, _) in enumerate(m.options)]
+            self._box(scr, h, w, m.title, body, m.footer(), width=max(50, max(len(o[0]) for o in m.options) + 8))
+        elif isinstance(m, FormModal):
+            lw = max(len(f.label) for f in m.fields) + 2
+            bw = min(w - 2, 110)
+            vw = max(10, bw - lw - 8)
+            body = [(t, self.style["dim"]) for t in m.intro]
+            if m.intro:
+                body.append(("", 0))
+            for i, f in enumerate(m.fields):
+                v = m.values[f.key]
+                if f.kind == "choice":
+                    label = dict(f.choices).get(v, v)
+                    shown = f"◀ {label} ▶" if i == m.idx else f"  {label}"
+                else:
+                    shown = (v[-(vw - 2):] if len(v) > vw - 2 else v) + ("█" if i == m.idx else "")
+                attr = curses.A_REVERSE if i == m.idx else 0
+                body.append((f"{f.label:>{lw}}  {shown}", attr))
+            body.append(("", 0))
+            cur = m.fields[m.idx]
+            body.append((cur.hint or ("←/→ or space changes the choice" if cur.kind == "choice" else ""),
+                         self.style["dim"]))
+            if m.error:
+                body.append((f"! {m.error}", self.style["bad"]))
+            self._box(scr, h, w, m.title, body, m.footer(), width=bw)
 
     def _draw_table(self, scr, snap, view, h, w):
         cols, rows, det, items = table(snap, view)
-        detail_h = 8 if rows else 0
-        list_h = max(3, h - 5 - detail_h - 1)
+        detail_h = 9 if rows else 0
+        list_h = max(3, h - 6 - detail_h - 1)
         self._put(scr, 3, 1, " " + "  ".join(f"{t:{a}{cw}}" for t, cw, a in cols), self.style["head"])
         if not rows:
             msg = {"Classical outputs": "no classical outputs: every coin is in a P2MR output",
-                   "Lightning": "no channels: ./pqln open alice <peer node_id> SATS"}.get(view, "(none)")
+                   "Lightning": "no channels: o opens one (funded from a P2MR wallet)",
+                   "PSBTs": "no PSBTs yet: p creates one from a P2MR wallet, i imports one"}.get(view, "(none)")
             self._put(scr, 5, 3, msg, self.style["good"] if view == "Classical outputs" else self.style["dim"])
             return
         sel = min(self.sel[view], len(rows) - 1)
@@ -638,7 +1087,7 @@ class Dashboard:
             self._put(scr, 4 + i, 1, line.ljust(w - 2) if idx == sel else line, attr)
         if len(rows) > list_h:
             self._put(scr, 4 + list_h, 2, f"{top + 1}-{min(top + list_h, len(rows))} of {len(rows)}", self.style["dim"])
-        y0 = h - 1 - detail_h
+        y0 = h - 2 - detail_h
         self._put(scr, y0, 0, "─" * (w - 1), self.style["dim"])
         for i, text in enumerate(det(sel)[: detail_h - 1]):
             self._put(scr, y0 + 1 + i, 2, text, self.style["head"] if i == 0 else 0)
@@ -652,6 +1101,10 @@ class Dashboard:
             return self.style["good"] if item["quantum_safe"] else self.style["warn"]
         if view == "Lightning":
             return self.style["good"] if item["state"] == "NORMAL" else self.style["dim"]
+        if view == "Wallets":
+            return self.style["warn"] if (item["counters_left"] or 0) <= 10 else self.style["good"]
+        if view == "PSBTs":
+            return {"broadcast": self.style["dim"], "ready to broadcast": self.style["good"]}.get(item["status"], 0)
         return 0
 
 

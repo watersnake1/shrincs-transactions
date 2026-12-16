@@ -4,7 +4,7 @@ import importlib
 import os
 import sys
 
-from . import config, faucet, post, pqwallet, report, wallet
+from . import config, faucet, post, pqwallet, psbt, report, wallet
 from .esplora import EsploraError
 from .faucet import FaucetError
 from .keystore import KeystoreError
@@ -82,6 +82,19 @@ def _cmd_wallet(ctx, a):
                                fee_rate=a.fee_rate)
     if c == "sweep-retired":
         return pqwallet.sweep_retired(ctx, a.fee_rate)
+    if c == "new":
+        return pqwallet.create_wallet(ctx, a.name, hybrid=a.hybrid, recovery_blocks=a.recovery_blocks)
+    if c == "new-address":
+        return pqwallet.new_address(ctx, label=a.label or "")
+    if c == "list":
+        rows = {}
+        for lk in pqwallet.wallets(ctx):
+            n = len(pqwallet.addresses(ctx, lk))
+            rows[lk.name + (" (default)" if lk.name == ctx.cfg.p2mr_wallet else "")] = (
+                f"{lk.address}  key {lk.key_id('main')}, "
+                f"{pqwallet.counters_left(ctx.keystore, lk.key_id('main'))} stateful signature(s) left, "
+                f"{n} address(es)")
+        return {"title": "P2MR wallets", "wallets": rows or "none: stx wallet init"}
     return {"title": "keys dumped", "file": wallet.dump_keys(ctx)}
 
 
@@ -92,6 +105,8 @@ def build_parser():
                    help="sign and check with testmempoolaccept, but do not broadcast (still uses SHRINCS counters)")
     p.add_argument("--stateless", action="store_true", help="sign statelessly (5,777 B) instead of using a counter")
     p.add_argument("--broadcast-via", choices=["node", "esplora"], help="default: SHRINCSNET_BROADCAST or node")
+    p.add_argument("-W", "--p2mr-wallet", metavar="NAME",
+                   help="the P2MR wallet to use (default: SHRINCSNET_P2MR_WALLET or 'wallet'); see wallet list")
     sub = p.add_subparsers(dest="command", required=True)
 
     w = sub.add_parser("wallet", help="the P2MR wallet that keeps your coins (and the bitcoind bridge wallet)")
@@ -122,6 +137,14 @@ def build_parser():
     wro.add_argument("--fee-rate", type=float, default=1.0, help="sat/vB (default 1)")
     wsr = wsub.add_parser("sweep-retired", help="move coins that reached a retired wallet address into the wallet")
     wsr.add_argument("--fee-rate", type=float, default=1.0, help="sat/vB (default 1)")
+    wn = wsub.add_parser("new", help="make another, named P2MR wallet with its own keys (use it with -W NAME)")
+    wn.add_argument("name")
+    wn.add_argument("--hybrid", action="store_true", help="hybrid keys (type 0x07: secp256k1 + P-521 + SHRINCS)")
+    wn.add_argument("--recovery-blocks", type=int, default=common.DEFAULT_RECOVERY_BLOCKS,
+                    help=f"leaf B delay (default {common.DEFAULT_RECOVERY_BLOCKS})")
+    wna = wsub.add_parser("new-address", help="another receive address of the wallet (same keys, no new backup)")
+    wna.add_argument("--label")
+    wsub.add_parser("list", help="every P2MR wallet, its key and how many addresses it has")
     wsub.add_parser("dump-keys", help="rewrite keys/wallet-keys.txt (bitcoind wallet descriptors)")
     w.set_defaults(func=_cmd_wallet)
 
@@ -155,8 +178,10 @@ def build_parser():
     ls.set_defaults(func=_cmd_locks)
 
     post.register(sub)
+    psbt.register(sub)
 
-    da = sub.add_parser("dash", help="terminal dashboard: wallet, P2MR and classical outputs, balances, Lightning")
+    da = sub.add_parser("dash", help="terminal dashboard: wallets, outputs, balances, Lightning, PSBTs, with actions "
+                        "(new wallet/address, send, PSBTs, open/close channels)")
     da.add_argument("--once", action="store_true", help="print one snapshot and exit (with --json: as JSON)")
     da.add_argument("--interval", type=int, default=60, help="seconds between automatic refreshes (default 60)")
     da.set_defaults(func=lambda ctx, a: __import__("shrincstx.dashboard", fromlist=["run"]).run(
@@ -175,6 +200,8 @@ def build_parser():
 def main(argv=None):
     args = build_parser().parse_args(argv)
     cfg = config.load()
+    if args.p2mr_wallet:
+        cfg.p2mr_wallet = args.p2mr_wallet
     ctx = Ctx(cfg, as_json=args.json, dry_run=args.dry_run, stateless=args.stateless,
               broadcast_via=args.broadcast_via or cfg.broadcast)
     try:

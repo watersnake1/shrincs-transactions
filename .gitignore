@@ -24,3 +24,6 @@ __pycache__/
 *.pyc
 *.hex
 .venv/
+
+# PSBTs made by stx psbt / the dashboard (public data, but local working files)
+/psbts/

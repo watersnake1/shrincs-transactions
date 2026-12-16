@@ -175,7 +175,11 @@ Wallet commands:
 ./stx wallet recover --to tb1z...    # leaf B: backup key, after 576 blocks, to another P2MR address
 ./stx wallet rotate                  # move every coin to a wallet with a fresh key (see 4.4)
 ./stx wallet sweep-retired           # move coins that reached a retired wallet address into the wallet
+./stx wallet new NAME [--hybrid]     # another P2MR wallet with its own keys (see 4.6)
+./stx wallet new-address [--label L] # another receive address of the wallet, same keys (see 4.6)
+./stx wallet list                    # every P2MR wallet: address, key, signatures left, addresses
 ./stx wallet dump-keys               # rewrite keys/wallet-keys.txt
+./stx -W NAME wallet ...             # any wallet command, on wallet NAME instead of the default
 ```
 
 **Spending from the P2MR wallet:**
@@ -256,19 +260,21 @@ It and every wallet payment warn once 10 or fewer are left.
 
 ### 4.5 The dashboard
 
-`./stx dash` opens a terminal dashboard (curses) with five views:
+`./stx dash` opens a terminal dashboard (curses) with seven views:
 
 | Key | View | Shows |
 |---|---|---|
-| `1` | Overview | Balances, broken down below, plus the main wallet and chain status, with any warnings (classical coins, low counters, coins in a retired wallet) |
-| `2` | P2MR outputs | Every P2MR coin this repo holds: P2MR wallet, locks, retired wallets, pqln wallets and Lightning channel funding outputs. Each shows its confirmations and whether leaf A or the leaf B recovery is open. The detail pane adds the leaf scripts, keys and counters. |
-| `3` | Classical outputs | Coins in bitcoind's bridge wallet (P2TR/P2WPKH, not quantum-safe), with the command that sweeps them |
-| `4` | Lightning | Each pqln node's channels: peer, state, capacity, local and remote balance, HTLCs, who funded it, where closes pay |
-| `5` | Addresses | Every address: the P2MR wallet, locks, pqln wallets, channel outputs and bitcoind's addresses, each with its type, whether it is quantum-safe, and what it holds |
+| `1` | Overview | Balances, broken down below, plus the main wallet, the other wallets and chain status, with any warnings (classical coins, low counters, coins in a retired wallet) |
+| `2` | Wallets | Every P2MR wallet: key type, confirmed and unconfirmed balance, coins, stateful signatures left, and its addresses |
+| `3` | P2MR outputs | Every P2MR coin this repo holds: wallets and their addresses, locks, retired wallets, pqln wallets and Lightning channel funding outputs. Each shows its confirmations and whether leaf A or the leaf B recovery is open. The detail pane adds the leaf scripts, keys and counters. |
+| `4` | Classical outputs | Coins in bitcoind's bridge wallet (P2TR/P2WPKH, not quantum-safe) |
+| `5` | Lightning | Each pqln node's channels: peer, state, capacity, local and remote balance, HTLCs, who funded it, where closes pay |
+| `6` | Addresses | Every address: wallets, locks, pqln wallets, channel outputs and bitcoind's addresses, each with its type, whether it is quantum-safe, and what it holds |
+| `7` | PSBTs | The PSBTs in `psbts/`: status (unsigned, signed k/n, ready, broadcast), amounts, fee, wallet |
 
 The Overview's balances are split into:
 
-- the P2MR wallet, confirmed and unconfirmed;
+- the P2MR wallets, confirmed and unconfirmed;
 - other locks;
 - retired wallets;
 - pqln wallets;
@@ -277,9 +283,29 @@ The Overview's balances are split into:
 
 plus the quantum-safe and overall totals.
 
-Navigation: `Tab` or `1`–`5` switch view, `↑`/`↓` (or `j`/`k`) and PgUp/PgDn select a row, the
+Navigation: `Tab` or `1`–`7` switch view, `↑`/`↓` (or `j`/`k`) and PgUp/PgDn select a row, the
 pane at the bottom shows the selected row's details, `r` refreshes now, and `q` quits. The
 dashboard refreshes itself every 60 s (`--interval N`).
+
+**Actions.** Each one opens a form. Then it shows exactly what will happen: the inputs, the outputs
+and whose they are, the fee, and the SHRINCS counters it will use. It does nothing until you press
+`y`, and `Esc` backs out at any point. `Enter` on a row lists that row's actions, and `m` lists
+them all.
+
+| Key | Action |
+|---|---|
+| `n` | New quantum-safe wallet: a name, SHRINCS or hybrid keys, recovery delay |
+| `a` | New receive address for a wallet (same keys; see 4.6) |
+| `s` | Send from a wallet: sign with SHRINCS and broadcast now. A destination that is not P2MR is flagged |
+| `p` | Create a PSBT from a wallet, to sign later (see 4.7). On the PSBTs view, `Enter` signs it, broadcasts it, shows its base64 or deletes it |
+| `i` | Import a PSBT (paste base64 or give a file) |
+| `o` | Open a Lightning channel funded in one transaction from a P2MR wallet (see 15). The peer is connected first if needed |
+| `c` | Close the selected channel, cooperatively or by force. You choose where your share goes: a P2MR wallet, or the node's own P2MR wallet |
+| `w` | Move a pqln node's own P2MR wallet coins (sweeps of force-closed channels, for example) into a P2MR wallet |
+| | Sweep bitcoind's classical coins into a P2MR wallet (`Enter` on the Classical view, or `m`) |
+
+Actions run in the background, so the views keep refreshing. The dashboard will not quit while one
+is still running.
 
 Every refresh runs against the local node only:
 
@@ -293,6 +319,72 @@ Every refresh runs against the local node only:
 ./stx dash --once             # print every view as text and exit
 ./stx --json dash --once      # the same snapshot as JSON
 ```
+
+### 4.6 More wallets, more addresses
+
+**Named wallets.** `stx wallet new savings` makes `locks/savings.json`. It has its own keys,
+`savings-main` and `savings-backup`, and the same two leaves as the default wallet. Every wallet
+command takes `-W savings`, for example `stx -W savings wallet balance`. The default wallet is
+`SHRINCSNET_P2MR_WALLET`, normally `wallet`. Change from a wallet's payments goes back to that
+wallet.
+
+**More addresses for one wallet.** `stx wallet new-address` adds address #1, #2 and so on. SHRINCS
+keys cannot be tweaked the way secp256k1 keys can, so a new address cannot come from a derived
+key. Instead it reuses the wallet's own two leaves and adds a third that is never spent:
+
+```
+leaf A:  <wallet key> OP_CHECKSIG                                       (as the wallet's)
+leaf B:  <N> OP_CHECKSEQUENCEVERIFY OP_DROP <backup key> OP_CHECKSIG    (as the wallet's)
+leaf C:  OP_RETURN <16-byte nonce>     nonce = SHA256(tag || main key seed || i)[:16]
+```
+
+The new leaf changes the Merkle root, and so the address.
+
+- **Spends cost the same.** Leaf A still has a 33-byte control block; only leaf B's grows, by 32 B.
+- **One counter pool.** Every address signs with the wallet key and shares its 65 stateful
+  signatures.
+- **Your backup still covers it.** The nonce comes from the key's seed, so the keystore alone
+  re-derives every address.
+- **Unlinkable until spent.** Nobody without the seed can tell the addresses belong together until
+  a spend reveals the shared key.
+- **Spending.** Coins at all of a wallet's addresses are spent together, each input with its own
+  address's control block.
+- **Rotation.** `wallet rotate` moves them too, and the old addresses stay with the retired
+  generation.
+
+### 4.7 Quantum-safe PSBTs
+
+`stx psbt` lays out a payment from a P2MR wallet as a BIP 174 PSBT. It can be signed later or
+elsewhere, by any keystore holding the key. BIP 174 has no P2MR fields yet, so the leaf travels in
+a proprietary field (`0xFC`, identifier `p2mr`). Bitcoin Core's `decodepsbt` and `analyzepsbt`
+read these PSBTs and compute their fee.
+
+| Where | Field | Content |
+|---|---|---|
+| input | `PSBT_IN_WITNESS_UTXO` (0x01) | the coin: amount and P2MR scriptPubKey |
+| input | `0xFC p2mr 0x00 <control block>` | leaf script ‖ leaf version (0xc2) |
+| input | `PSBT_IN_FINAL_SCRIPTWITNESS` (0x08) | `[signature, leaf script, control block]` once signed |
+| output | `0xFC p2mr 0x01` | label (whose output it is) |
+| global | `0xFC p2mr 0x02` | JSON: created, wallet, fee rate, note, broadcast txid |
+
+```bash
+./stx psbt create --to tb1z...:250000 [--op-return-text T] [--fee-rate R] [--note N]   # psbts/<time>-<txid>.psbt
+./stx psbt show FILE                 # inputs (whose, still unspent?), outputs (whose, P2MR?), fee, what is signed
+./stx psbt sign FILE [--broadcast]   # sign every input whose key is in this keystore
+./stx psbt broadcast FILE            # testmempoolaccept, then broadcast
+./stx psbt list
+```
+
+- **Creating signs nothing.** It uses no counter. The fee is sized as if 8 other signatures came
+  first, because a stateful signature grows 16 B per counter, so the fee rate holds when it is
+  signed later.
+- **Signing trusts nothing in the PSBT.** It checks that each offered leaf commits to its coin's
+  own P2MR address, and that every input is unspent at the stated amount, before it uses a
+  counter. Each signature commits to every input amount and every output (BIP 341 sighash), so a
+  PSBT cannot misstate the fee.
+- **Each signature uses one counter**, even if the PSBT is never broadcast.
+- **Several signers.** A PSBT whose inputs belong to different signers is finalized one input at a
+  time (`signed 1/2`). Fields from other software are kept unchanged.
 
 ## 5. SHRINCS keys and counters (read this)
 
@@ -666,7 +758,7 @@ To repeat all of this in one run, use `python3 tests/live_signet.py --broadcast`
 ## 12. Tests
 
 ```bash
-python3 -m unittest discover tests        # 97 tests, offline, ~150 s
+python3 -m unittest discover tests        # 117 tests, offline, ~155 s
 ```
 
 The tests use a fake node and explorer (`tests/fakes.py`), so they run with no node and no
@@ -684,6 +776,15 @@ network. They cover:
 - **Wallet rotation:** every coin moved, batching, dry-run resume, an interrupted switch, retired-wallet sweeps and the low-counter warning.
 - **Dashboard:** balances, coin and recovery status, unconfirmed change, warnings, and channels of stopped pqln nodes.
 - **`stx post`:** the menu, re-prompts, declining (signs nothing), large messages, new vaults and piped input.
+- **Named wallets and addresses:** creating and selecting wallets, addresses re-derived from the
+  keystore, payments spending coins at several addresses (every input's control block and
+  signature checked), and rotation moving coins at extra addresses.
+- **PSBTs:** round trips through base64, creating uses no counter, signing, broadcasting and
+  recording change, refusing a leaf that does not commit to the coin or a spent coin before any
+  counter is used, partial signing, and keeping other software's fields.
+- **Dashboard actions:** each flow driven by scripted answers. Re-prompts, cancelling, declining
+  (nothing signed, no counter used), the non-P2MR warning, PSBT create, sign and broadcast, and
+  channel close destinations. Open, close and withdraw are run against a fake pqln control port.
 
 The fakes cannot test consensus itself. That is covered by the live transactions in section 11,
 each accepted by the real node's `testmempoolaccept` first.
@@ -722,16 +823,19 @@ shrincstx/
   p2mr.py                   trees, tb1z addresses, control blocks, sighash, local checks, disassembler
   node.py / esplora.py      bitcoin-cli wrapper / explorer REST client
   faucet.py                 faucet proof of work and claim
-  pqwallet.py               the P2MR wallet: coins, multi-input payments, funding, sweep, recovery, rotation
+  pqwallet.py               P2MR wallets: named wallets, extra addresses, coins, multi-input payments,
+                            funding, sweep, recovery, rotation
+  psbt.py                   `stx psbt`: BIP 174 PSBTs for P2MR spends (proprietary p2mr leaf field)
   wallet.py                 wallet setup (bitcoin-wallet bridge wallet + P2MR wallet)
   envelope.py               PQAT v2
   post.py                   `stx post`: interactive OP_RETURN messages
-  dashboard.py              `stx dash`: curses dashboard of wallet, outputs, balances, Lightning
+  dashboard.py              `stx dash`: curses dashboard of wallets, outputs, balances, Lightning, PSBTs
+  actions.py                the dashboard's actions (forms, confirmations), independent of curses
   report.py                 human and JSON output
   locks/common.py           lock files, coin lookup, outputs, fees, sign-check-broadcast
   locks/pwlock.py, attest.py, multisig.py
   vendor/test_framework/    bitcoin-dev test framework subset (MIT), pinned at 52785a9
-  pqln.py                   ./pqln: runs py-pqln against this node and framework
+  pqln.py                   ./pqln: runs py-pqln against this node and framework; open/close/withdraw
 scripts/vendor_test_framework.sh
 external/py-pqln/           git submodule: ZeusLN/py-pqln, post-quantum Lightning prototype
 pqln                        wrapper for python3 -m shrincstx.pqln
@@ -748,8 +852,10 @@ Poon-Dryja channels whose outputs are P2MR, signed with SHRINCS. It supports two
 
 It also supports zero-fee TRUC commitments and splicing. It is included as a git submodule in
 `external/py-pqln`. The submodule points at the fork
-[watersnake1/py-pqln](https://github.com/watersnake1/py-pqln), which is upstream `9547430` plus
-single-transaction channel funding (`openext`/`fundext`, below).
+[watersnake1/py-pqln](https://github.com/watersnake1/py-pqln). That fork is upstream `9547430` plus
+single-transaction channel funding (`openext`/`fundext`, below), plus two control methods:
+`setcloseto`, which chooses where a close pays, and `withdraw`, which pays out of the node's own
+P2MR wallet.
 
 ```bash
 git submodule update --init          # after cloning this repo
@@ -799,8 +905,27 @@ stx P2MR wallet coin ──one tx──> channel funding output (P2MR 2-of-2, Ha
 ./pqln cli alice listchannels                    # NORMAL after 1 confirmation
 ./pqln cli bob invoice 10000000                  # msat
 ./pqln cli alice pay <invoice>
-./pqln cli alice close <channel_id> pqc          # alice's balance pays back to the stx wallet
+./pqln close alice <channel_id prefix>           # alice's balance pays back to the stx wallet
 ```
+
+**Closing, and getting coins back into P2MR wallets:**
+
+```bash
+./pqln close alice <channel> [--to wallet|savings|node|tb1z…]   # cooperative close
+./pqln close alice <channel> --force [--to …]                    # broadcast alice's commitment
+./pqln withdraw bob [--to wallet|savings|tb1z…] [--sats N]       # bob's own P2MR wallet -> a stx wallet
+```
+
+- **`--to` (`setcloseto`)** redirects this node's share of the close, and of any sweeps after a
+  force close, to any P2MR destination. It works on a channel the node did not fund, so bob's share
+  can go to a stx wallet too. Without `--to`, a close pays wherever the channel already pays.
+- **`withdraw`** moves what a node holds in its own P2MR wallet into a stx P2MR wallet: closes and
+  sweeps that paid the node, or coins from `./pqln fund`. It takes all of it, or `--sats N` with the
+  change kept.
+- **Peers after a restart.** Nodes do not reconnect to their peers by themselves after a restart.
+  `./pqln open`, `./pqln close` and the dashboard reconnect a local peer when they need it.
+- **The same actions are in `./stx dash`:** `o` opens a channel, `c` closes one, `w` withdraws
+  (see 4.5).
 
 `./pqln open` works in four steps. The funding transaction is only signed after both commitments
 exist, so the coins can never be stranded in a channel that cannot be closed:
@@ -823,14 +948,15 @@ abandoned, and the coin stays in the stx wallet.
 **Funding through the node's wallet instead** takes two transactions. `./pqln fund alice SATS`
 pays alice's P2MR address from the stx wallet. Once that coin has confirmed,
 `./pqln cli alice open <bob node_id> SATS` opens a channel from it. Closes of such a channel pay
-alice's pqln wallet, and pqln has no command to send coins from there.
+alice's pqln wallet, and `./pqln withdraw alice` moves them on to the stx wallet.
 
 **py-pqln's own tests** run on a private regtest chain with the bundle's `bitcoind`:
 
 ```bash
 ./pqln run tests/e2e_hashcover_regtest.py --pq-wallet
 ./pqln run tests/e2e_regtest.py
-./pqln run tests/e2e_external_funding_regtest.py  # openext / fundext / close_to (the fork's addition)
+./pqln run tests/e2e_external_funding_regtest.py  # the fork's additions: openext / fundext / close_to,
+                                                  # setcloseto across a restart, withdraw
 ./pqln run tools/compare_proposals.py
 ```
 
@@ -840,6 +966,8 @@ alice's pqln wallet, and pqln has no command to send coins from there.
   never copy it back over a newer one.
 - Its README lists what it does not implement: channel re-establishment, gossip, BOLT 11, and an
   encrypted transport. Use test coins only.
+- The `./pqln open … PEER` argument takes a node_id or a local node's name, and `--from WALLET`
+  funds from a named wallet.
 - **To take upstream changes,** merge ZeusLN's `master` into the fork, push the fork, and then
   commit the new submodule pointer here:
 

@@ -56,3 +56,31 @@ def _print_field(key, value, indent=2):
 
 def confirmation_hint():
     return f"blocks come about every {BLOCK_SECONDS} s; the explorer shows the tx at once and confirms it in the next block"
+
+
+def lines(result):
+    """A result as text lines for a screen (the terminal UI): one list item per line, no tx hex."""
+    out = []
+
+    def add(key, value, indent=0):
+        pad = " " * indent
+        if isinstance(value, dict):
+            out.append(f"{pad}{key}:")
+            for k, v in value.items():
+                add(k, v, indent + 2)
+        elif isinstance(value, list):
+            out.append(f"{pad}{key}:" + ("" if value else " -"))
+            for v in value:
+                if isinstance(v, (dict, list)):
+                    add("-", v, indent + 2)
+                else:
+                    out.append(f"{pad}  {v}")
+        elif key != "show_hex":
+            out.append(f"{pad}{key}: {_default(value) if isinstance(value, (bytes, Decimal)) else value}")
+
+    for key, value in result.items():
+        if key not in ("title", "warnings", "next", "tx_hex", "show_hex"):
+            add(key, value)
+    out += [f"WARNING: {w}" for w in result.get("warnings", [])]
+    out += [f"next: {n}" for n in result.get("next", [])]
+    return out

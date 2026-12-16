@@ -191,6 +191,7 @@ class Utxo:
     sats: int
     spk: bytes
     confirmations: int = 0
+    lock: object = field(default=None, repr=False, compare=False)  # the lock whose address holds it
 
     @property
     def outpoint(self):
@@ -378,34 +379,22 @@ def finish(ctx, lock, tx, utxo, leaf_name, stack_items, **kw):
 
 
 def finish_multi(ctx, lock, tx, utxos, leaf_name, stacks, *, title, signatures=(), labels=(), extra=None,
-                 warnings=()):
-    """finish() for a transaction whose inputs all spend coins of `lock` through the same leaf."""
-    leaf = lock.leaf(leaf_name)
-    cb = p2mr.control_block(leaf)
-    # The node recomputes this too; checking first gives a clear error instead of a policy reject.
-    if not p2mr.verify_control_block(leaf.script, cb, lock.program):
-        raise LockError("control block does not commit to the lock's Merkle root")
+                 warnings=(), input_locks=None):
+    """finish() for a transaction whose inputs all spend through the same leaf name: of `lock`, or of
+    input_locks[i] for input i (the addresses of one wallet share their leaf A but not their trees)."""
+    input_locks = list(input_locks or [lock] * len(stacks))
     tx.wit.vtxinwit = []
-    for stack_items in stacks:
+    for lk, stack_items in zip(input_locks, stacks):
+        leaf = lk.leaf(leaf_name)
+        cb = p2mr.control_block(leaf)
+        # The node recomputes this too; checking first gives a clear error instead of a policy reject.
+        if not p2mr.verify_control_block(leaf.script, cb, lk.program):
+            raise LockError(f"control block does not commit to {lk.name}'s Merkle root")
         w = CTxInWitness()
         w.scriptWitness.stack = [bytes(x) for x in stack_items] + [bytes(leaf.script), cb]
         tx.wit.vtxinwit.append(w)
     tx_hex = tx.serialize().hex()
-
-    accept = ctx.node.testmempoolaccept(tx_hex)
-    if not accept.get("allowed"):
-        raise LockError(f"node rejects the transaction: {accept.get('reject-reason')} "
-                        f"{accept.get('reject-details', '')}".strip())
-
-    broadcast = False
-    if not ctx.dry_run:
-        if ctx.broadcast_via == "esplora":
-            txid = ctx.esplora.broadcast(tx_hex)
-        else:
-            txid = ctx.node.sendrawtransaction(tx_hex)
-        if txid != tx.txid_hex:
-            raise LockError(f"broadcast returned {txid}, expected {tx.txid_hex}")
-        broadcast = True
+    broadcast = check_and_broadcast(ctx, tx)
 
     fee = sum(u.sats for u in utxos) - sum(o.nValue for o in tx.vout)
     wit = [w.scriptWitness.stack for w in tx.wit.vtxinwit]
@@ -448,14 +437,33 @@ def finish_multi(ctx, lock, tx, utxos, leaf_name, stacks, *, title, signatures=(
     return result
 
 
+def check_and_broadcast(ctx, tx):
+    """testmempoolaccept, then broadcast unless --dry-run. Returns whether it was broadcast."""
+    tx_hex = tx.serialize().hex()
+    accept = ctx.node.testmempoolaccept(tx_hex)
+    if not accept.get("allowed"):
+        raise LockError(f"node rejects the transaction: {accept.get('reject-reason')} "
+                        f"{accept.get('reject-details', '')}".strip())
+    if ctx.dry_run:
+        return False
+    if ctx.broadcast_via == "esplora":
+        txid = ctx.esplora.broadcast(tx_hex)
+    else:
+        txid = ctx.node.sendrawtransaction(tx_hex)
+    if txid != tx.txid_hex:
+        raise LockError(f"broadcast returned {txid}, expected {tx.txid_hex}")
+    return True
+
+
+WALLET_TYPES = ("p2mr-wallet", "p2mr-wallet-addr")
+
+
 def record_outputs(ctx, tx, *locks):
-    """Note outputs of a broadcast tx that pay to known locks (this lock's change, the P2MR wallet)."""
+    """Note outputs of a broadcast tx that pay to known locks: these, and every P2MR wallet address we hold."""
     targets = {bytes(lk.spk): lk for lk in locks}
-    try:
-        w = wallet_lock(ctx)
-        targets.setdefault(bytes(w.spk), w)
-    except LockError:
-        pass
+    for lk in all_locks(ctx.cfg):
+        if lk.type in WALLET_TYPES:
+            targets.setdefault(bytes(lk.spk), lk)
     for i, o in enumerate(tx.vout):
         lk = targets.get(bytes(o.scriptPubKey))
         if lk is not None:

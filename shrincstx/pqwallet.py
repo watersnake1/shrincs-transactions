@@ -5,11 +5,26 @@
 
 Faucet claims pay this address directly; `stx fund` pays locks from it; every change or leftover
 output of every command returns to it. bitcoind's wallet is only a bridge: `wallet sweep` (and
-`wallet init`) move anything it holds into P2MR, since its own outputs are classical (tb1p/tb1q)."""
+`wallet init`) move anything it holds into P2MR, since its own outputs are classical (tb1p/tb1q).
+
+Named wallets: `wallet new NAME` makes another wallet with its own keys (locks/NAME.json); `-W NAME`
+points any wallet command at it. SHRINCSNET_P2MR_WALLET names the default one ("wallet").
+
+More addresses: `wallet new-address` adds a receive address to a wallet without a new key. Address #i
+is the same two leaves plus a third that is never spent,
+
+    leaf C:  OP_RETURN <16-byte nonce>     nonce = SHA256(tag || main key seed || i)[:16]
+
+which changes the Merkle root (so the address) and nothing else: leaf A keeps a 33-byte control block,
+the wallet key's counters are shared, and the keystore alone still re-derives every address. The nonce
+comes from the secret seed, so nobody can link the addresses before a spend reveals the shared key."""
+import dataclasses
+import hashlib
 import os
+import re
 
 from test_framework.messages import tx_from_hex
-from test_framework.script import OP_CHECKSIG, CScript
+from test_framework.script import OP_CHECKSIG, OP_RETURN, CScript
 
 from . import p2mr, report
 from .esplora import EsploraError
@@ -20,6 +35,8 @@ from .locks.common import Lock, LockError, Payment
 from .node import NodeError
 
 LOCK_TYPE = "p2mr-wallet"
+ADDR_TYPE = "p2mr-wallet-addr"  # an extra receive address of a wallet (same keys, leaf C nonce)
+NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 ROTATE_WARN_LEFT = 10  # warn when the wallet key has this many stateful signatures left
 SWEEP_BATCH = 25       # coins per rotation transaction, keeping each well under the standard weight limit
 
@@ -59,6 +76,92 @@ def _create(ctx, lock_name, main_id, backup_id, kind, recovery_blocks, generatio
                        params={"generation": generation}, recovery_blocks=recovery_blocks)
 
 
+# ---------------------------------------------------------------------------
+# Named wallets and extra addresses
+# ---------------------------------------------------------------------------
+def ctx_for(ctx, name):
+    """ctx with `name` as its P2MR wallet: every wallet function then acts on that wallet."""
+    if not name or name == ctx.cfg.p2mr_wallet:
+        return ctx
+    return dataclasses.replace(ctx, cfg=dataclasses.replace(ctx.cfg, p2mr_wallet=name))
+
+
+def is_active_wallet(lk):
+    """A wallet in use: not a retired generation (<name>.genN) and not a prepared rotation (<name>.next)."""
+    return (lk.type == LOCK_TYPE and not lk.data["params"].get("retired")
+            and not lk.name.endswith(".next") and ".gen" not in lk.name)
+
+
+def wallets(ctx, locks=None):
+    """Every wallet in use, the default one first."""
+    found = [lk for lk in (locks if locks is not None else common.all_locks(ctx.cfg)) if is_active_wallet(lk)]
+    return sorted(found, key=lambda lk: (lk.name != ctx.cfg.p2mr_wallet, lk.name))
+
+
+def create_wallet(ctx, name, *, hybrid=False, recovery_blocks=common.DEFAULT_RECOVERY_BLOCKS):
+    """A new named P2MR wallet with its own main and backup keys (locks/NAME.json, keys NAME-main/-backup)."""
+    if not NAME_RE.match(name or "") or ".gen" in name or name.endswith(".next"):
+        raise LockError("a wallet name is a letter, then up to 31 letters, digits, '-' or '_'")
+    if Lock.exists(ctx.cfg, name):
+        raise LockError(f"a lock or wallet named {name!r} exists already ({Lock.path_for(ctx.cfg, name)})")
+    ks = ctx.keystore
+    for kid in (f"{name}-main", f"{name}-backup"):
+        if ks.has(kid):
+            raise LockError(f"key {kid!r} is already in the keystore; choose another wallet name")
+    kind = KIND_HYBRID if hybrid else "shrincs"
+    lock = _create(ctx, name, f"{name}-main", f"{name}-backup", kind, recovery_blocks, generation=1)
+    return {
+        "title": f"new P2MR wallet ({name})",
+        "address": lock.address,
+        "keys": {"main (leaf A)": f"{lock.key_id('main')} ({common.describe_key(ks.pubkey(lock.key_id('main')))}), "
+                                  f"{counters_left(ks, lock.key_id('main'))} stateful signatures",
+                 "backup (leaf B)": f"{lock.key_id('backup')}, after {recovery_blocks} blocks"},
+        "lock_file": lock.path,
+        "links": {"address": ctx.cfg.address_url(lock.address)},
+        "next": [f"use it with -W {name}, e.g. stx -W {name} wallet balance",
+                 "back up the keystore now: these keys come from fresh randomness"],
+    }
+
+
+def _address_nonce(ks, key_id, index):
+    seed = bytes.fromhex(ks.entry(key_id)["seed"])
+    return hashlib.sha256(b"shrincstx/p2mr-wallet-address" + seed + index.to_bytes(4, "big")).digest()[:16]
+
+
+def addresses(ctx, lock, locks=None):
+    """The wallet's main lock, then its extra address locks (same main key) by index."""
+    main = lock.key_id("main")
+    extra = [lk for lk in (locks if locks is not None else common.all_locks(ctx.cfg))
+             if lk.type == ADDR_TYPE and lk.key_id("main") == main]
+    return [lock] + sorted(extra, key=lambda lk: lk.data["params"]["index"])
+
+
+def new_address(ctx, lock=None, label=""):
+    """Add receive address #i to a wallet: leaves A and B as the wallet's, plus leaf C's nonce."""
+    lock = lock or common.wallet_lock(ctx)
+    if lock.type != LOCK_TYPE:
+        raise LockError(f"{lock.name} is not a P2MR wallet")
+    ks = ctx.keystore
+    index = max([lk.data["params"]["index"] for lk in addresses(ctx, lock)[1:]], default=0) + 1
+    rb = lock.data["recovery_blocks"]
+    leaves = [(n, bytes.fromhex(lock.data["leaves"][n]["script"]), lock.data["leaves"][n]["role"]) for n in ("A", "B")]
+    leaves.append(("C", CScript([OP_RETURN, _address_nonce(ks, lock.key_id("main"), index)]),
+                   f"address #{index} nonce (never spent)"))
+    addr = Lock.create(ctx.cfg, f"{lock.name}.addr{index}", ADDR_TYPE, leaves,
+                       keys=dict(lock.data["keys"]), recovery_blocks=rb,
+                       params={"wallet": lock.name, "index": index, "label": label,
+                               "generation": lock.data["params"].get("generation", 1)})
+    return {
+        "title": f"new address #{index} of P2MR wallet ({lock.name})",
+        "address": addr.address,
+        "label": label or "(none)",
+        "spends_with": f"the wallet's key {lock.key_id('main')} (leaf A), backup {lock.key_id('backup')} "
+                       f"after {rb} blocks (leaf B)",
+        "lock_file": addr.path,
+        "links": {"address": ctx.cfg.address_url(addr.address)},
+    }
+
+
 def _fetch_tx(ctx, txid):
     try:
         raw = ctx.node.getrawtransaction(txid, verbose=False)
@@ -89,42 +192,46 @@ def record_incoming(ctx, txid, source, lock=None):
 
 
 def utxos(ctx, lock=None):
-    """Unspent wallet coins, largest first: the explorer's view plus recorded fundings, each checked with the node."""
+    """Unspent coins at every address of a wallet, largest first: the explorer's view plus recorded
+    fundings, each checked with the node. Each coin's .lock is the address lock it pays."""
     lock = lock or common.wallet_lock(ctx)
-    for f in [f for f in lock.data["fundings"] if f["vout"] is None]:
-        record_incoming(ctx, f["txid"], f["source"].replace(" (pending)", ""), lock)
-    candidates = []
-    try:
-        candidates += [(u["txid"], u["vout"]) for u in ctx.esplora.utxos(lock.address)]
-    except EsploraError:
-        pass
-    candidates += [(f["txid"], f["vout"]) for f in lock.data["fundings"] if f["vout"] is not None]
     coins = []
-    for txid, vout in dict.fromkeys(candidates):
-        out = ctx.node.gettxout(txid, vout)
-        if out and bytes.fromhex(out["scriptPubKey"]["hex"]) == lock.spk:
-            coins.append(common.Utxo(txid, vout, common._sats(out["value"]), lock.spk,
-                                     int(out.get("confirmations", 0))))
+    for lk in (addresses(ctx, lock) if lock.type == LOCK_TYPE else [lock]):
+        for f in [f for f in lk.data["fundings"] if f["vout"] is None]:
+            record_incoming(ctx, f["txid"], f["source"].replace(" (pending)", ""), lk)
+        candidates = []
+        try:
+            candidates += [(u["txid"], u["vout"]) for u in ctx.esplora.utxos(lk.address)]
+        except EsploraError:
+            pass
+        candidates += [(f["txid"], f["vout"]) for f in lk.data["fundings"] if f["vout"] is not None]
+        for txid, vout in dict.fromkeys(candidates):
+            out = ctx.node.gettxout(txid, vout)
+            if out and bytes.fromhex(out["scriptPubKey"]["hex"]) == lk.spk:
+                coins.append(common.Utxo(txid, vout, common._sats(out["value"]), lk.spk,
+                                         int(out.get("confirmations", 0)), lock=lk))
     return sorted(coins, key=lambda u: u.sats, reverse=True)
 
 
-def _sig_sizes(ks, key_id, n, stateless):
-    """Signature sizes (with hash type) for the next n signatures of a key: counters next, next+1, ..."""
+def _sig_sizes(ks, key_id, n, stateless, slack=0):
+    """Signature sizes (with hash type) for the next n signatures of a key: counters next, next+1, ...
+    slack: size them as if that many other signatures came first (for a PSBT signed later)."""
     e = ks.entry(key_id)
     extra = HYBRID_CLASSICAL_SIG_SIZE if e.get("kind") == KIND_HYBRID else 0
-    start, top = e["next_counter"], max_counter(tuple(e["structure"]))
+    start, top = e["next_counter"] + slack, max_counter(tuple(e["structure"]))
     counters = [None if stateless or start + i > top else start + i for i in range(n)]
     sizes = [extra + 1 + (STATELESS_SIG_SIZE if c is None else stateful_sig_size(c, tuple(e["structure"])))
              for c in counters]
     return counters, sizes
 
 
-def plan_pay(ctx, payments, *, trailing=(), fee_rate=1.0, lock=None, coins=None, change=None):
+def plan_pay(ctx, payments, *, trailing=(), fee_rate=1.0, lock=None, coins=None, change=None, counter_slack=0):
     """Choose coins and lay out an unsigned payment from the P2MR wallet (leaf A). Nothing is signed.
 
     Coins are chosen largest first, so most payments spend one coin and use one SHRINCS counter.
     With `coins` given, every one of them is spent and `change` (default: the wallet) takes the rest:
-    that is how rotation moves a whole wallet. The fee is sized for the counters the key will use next."""
+    that is how rotation moves a whole wallet. The fee is sized for the counters the key will use next
+    (plus counter_slack: stateful signatures grow 16 B per counter)."""
     lock = lock or common.wallet_lock(ctx)
     ks, key_id = ctx.keystore, lock.key_id("main")
     if any(p.sats is None for p in payments):
@@ -136,15 +243,17 @@ def plan_pay(ctx, payments, *, trailing=(), fee_rate=1.0, lock=None, coins=None,
                         "or stx wallet sweep if bitcoind's wallet holds some")
     need = sum(p.sats for p in payments) + sum(o.nValue for o in trailing)
     change = change or Payment(lock.spk, None, f"{lock.address} (P2MR wallet change)")
-    leaf = lock.leaf("A")
-    script_len, cb_len = len(leaf.script), len(p2mr.control_block(leaf))
+    def leaf_sizes(coin):
+        leaf = (coin.lock or lock).leaf("A")
+        return len(leaf.script), len(p2mr.control_block(leaf))
     chosen = []
     for coin in coins:
         chosen.append(coin)
-        counters, sizes = _sig_sizes(ks, key_id, len(chosen), ctx.stateless)
+        counters, sizes = _sig_sizes(ks, key_id, len(chosen), ctx.stateless, counter_slack)
         draft, _ = common.build_outputs(sum(u.sats for u in chosen) + 10**15, payments, trailing, change, fee=0)
         tx = common.make_tx(chosen, draft, common.SEQUENCE_RBF)
-        fee = common.fee_for(common.vsize_with_witness(tx, [[s, script_len, cb_len] for s in sizes]), fee_rate)
+        fee = common.fee_for(common.vsize_with_witness(
+            tx, [[s, *leaf_sizes(u)] for s, u in zip(sizes, chosen)]), fee_rate)
         if take_all and len(chosen) < len(coins):
             continue
         if sum(u.sats for u in chosen) >= need + fee + common.DUST_LIMIT:
@@ -165,12 +274,13 @@ def sign_plan(ctx, plan, *, title, extra=None, warnings=(), strict=True):
     caller can re-plan. Not strict: sign with whatever counters come next and keep the transaction as
     planned (needed once its txid is committed elsewhere, e.g. a channel); the fee rate may differ slightly."""
     lock, key_id, tx, chosen = plan["lock"], plan["key_id"], plan["tx"], plan["coins"]
-    ks, leaf = ctx.keystore, lock.leaf("A")
+    ks = ctx.keystore
     spent = [u.as_spent_output() for u in chosen]  # every input's sighash commits to all spent outputs
     stacks, sigs = [], []
     for i, u in enumerate(chosen):
-        sig, ctr = p2mr.sign_leaf(ks, key_id, tx, spent, i, leaf, stateless=ctx.stateless,
-                                  note=common.sig_note(lock, "A", u),
+        lk = u.lock or lock  # one of the wallet's addresses: same leaf A, its own control block
+        sig, ctr = p2mr.sign_leaf(ks, key_id, tx, spent, i, lk.leaf("A"), stateless=ctx.stateless,
+                                  note=common.sig_note(lk, "A", u),
                                   expect_counter=plan["counters"][i] if strict else False)
         stacks.append([sig])
         sigs.append(f"input {i}: " + common.describe_sig(key_id, sig, ctr, ks.kind(key_id) == KIND_HYBRID))
@@ -178,7 +288,8 @@ def sign_plan(ctx, plan, *, title, extra=None, warnings=(), strict=True):
     if left <= ROTATE_WARN_LEFT and lock.path == Lock.path_for(ctx.cfg, ctx.cfg.p2mr_wallet):
         warnings = list(warnings) + [rotate_hint(left)]
     return common.finish_multi(ctx, lock, tx, chosen, "A", stacks, title=title, signatures=sigs,
-                               labels=plan["labels"], extra=extra, warnings=warnings)
+                               labels=plan["labels"], extra=extra, warnings=warnings,
+                               input_locks=[u.lock or lock for u in chosen])
 
 
 def pay(ctx, payments, *, trailing=(), fee_rate=1.0, title="P2MR wallet payment", extra=None, warnings=(),
@@ -236,7 +347,9 @@ def balance(ctx):
         "title": f"P2MR wallet {lock.name}",
         "address": lock.address,
         "balance": f"{sum(u.sats for u in coins)} sats in {len(coins)} coin(s)",
-        "coins": [f"{u.outpoint} {u.sats} sats ({u.confirmations} conf)" for u in coins],
+        "coins": [f"{u.outpoint} {u.sats} sats ({u.confirmations} conf)"
+                  + (f" at {u.lock.name}" if u.lock is not None and u.lock is not lock else "") for u in coins],
+        "addresses": len(addresses(ctx, lock)),
         "next_counter": ctx.keystore.next_counter(lock.key_id("main")),
         "links": {"address": ctx.cfg.address_url(lock.address)},
         "warnings": [],

@@ -14,9 +14,16 @@ tests start bitcoind from $PQLN_BITCOIN_DEV/build/bin. We build that layout from
   ./pqln cli NAME METHOD [PARAMS...]      call a running node's control port
   ./pqln fund NAME SATS [--fee-rate R] [--dry-run]
                                           pay the node's P2MR address from this repo's P2MR wallet
-  ./pqln open NAME PEER_ID SATS [--fee-rate R] [--close-to wallet|node|TB1Z_ADDR] [--dry-run]
+  ./pqln open NAME PEER SATS [--fee-rate R] [--close-to wallet|node|WALLET|TB1Z_ADDR] [--from WALLET] [--dry-run]
                                           open a channel funded in ONE transaction from this repo's
-                                          P2MR wallet; closes pay back to it (--close-to wallet, default)
+                                          P2MR wallet; closes pay back to it (--close-to wallet, default).
+                                          PEER: a node_id or a local node's name (connected if needed)
+  ./pqln close NAME CHANNEL [--force] [--to wallet|node|WALLET|TB1Z_ADDR]
+                                          close a channel (cooperatively, or --force); --to first
+                                          redirects this side's share (and sweeps) to that P2MR output
+  ./pqln withdraw NAME [--to wallet|WALLET|TB1Z_ADDR] [--sats N] [--fee-rate R]
+                                          move the node's own P2MR wallet coins (all, or N sats) to a
+                                          P2MR output, by default this repo's P2MR wallet
   ./pqln run FILE [ARGS...]               run a py-pqln script, e.g. tests/e2e_regtest.py
   ./pqln env                              print the exports, for eval "$(./pqln env)"
 """
@@ -135,6 +142,16 @@ def _saved_options(name, extra):
     return list(extra)
 
 
+class PqlnError(RuntimeError):
+    pass
+
+
+def node_names():
+    """Every pqln node set up under ln/ (running or not)."""
+    return sorted(n for n in os.listdir(LN_DIR) if os.path.exists(_node_file(n, "pqln-ports.json"))) \
+        if os.path.isdir(LN_DIR) else []
+
+
 def _pid(name):
     """PID of node NAME if it is running (checked against /proc, so a stale pid file is ignored)."""
     try:
@@ -148,7 +165,8 @@ def _pid(name):
 
 
 def _call(name, method, *params, timeout=10):
-    sys.path.insert(0, PQLN_DIR)
+    if PQLN_DIR not in sys.path:
+        sys.path.insert(0, PQLN_DIR)
     from pqln.cli import call  # stdlib only
     return call(control_port(name), method, *params, timeout=timeout)
 
@@ -190,8 +208,7 @@ def stop(name):
 
 
 def status():
-    names = sorted(n for n in os.listdir(LN_DIR) if os.path.exists(_node_file(n, "pqln-ports.json"))) \
-        if os.path.isdir(LN_DIR) else []
+    names = node_names()
     if not names:
         print("no pqln nodes yet: ./pqln start NAME --proposal hashcover")
     for n in names:
@@ -212,29 +229,36 @@ def status():
                   f"{json.dumps({k: v for k, v in c.items() if k not in ('channel_id', 'state')})[:160]}")
 
 
-def control_port(name):
+def _port(name, which):
     path = os.path.join(LN_DIR, name, "pqln-ports.json")
     if not os.path.exists(path):
-        sys.exit(f"no pqln node {name!r}: start it with ./pqln node {name}")
+        raise PqlnError(f"no pqln node {name!r}: start it with ./pqln start {name} --proposal hashcover")
     with open(path) as f:
-        return json.load(f)["control"]
+        return json.load(f)[which]
 
 
-def fund(cfg, name, sats, fee_rate, dry_run=False):
-    """Pay node NAME's P2MR address from this repo's P2MR wallet (change returns to the wallet)."""
-    from . import pqwallet, report
-    from .locks.common import Ctx, LockError, Payment
+def control_port(name):
+    return _port(name, "control")
+
+
+def _ctx(cfg, dry_run=False, wallet=None):
+    from . import pqwallet
+    from .locks.common import Ctx
+    return pqwallet.ctx_for(Ctx(cfg, as_json=False, dry_run=dry_run, stateless=False,
+                                broadcast_via=cfg.broadcast), wallet)
+
+
+def fund(ctx, name, sats, fee_rate):
+    """Pay node NAME's P2MR address from the P2MR wallet (change returns to the wallet)."""
+    from . import pqwallet
+    from .locks.common import Payment
 
     addr = _call(name, "pqaddress", timeout=120)["address"]
-    ctx = Ctx(cfg, as_json=False, dry_run=dry_run, stateless=False, broadcast_via=cfg.broadcast)
     spk = ctx.node.address_spk(addr)
-    try:
-        res = pqwallet.pay(ctx, [Payment(spk, sats, f"{addr} (pqln node {name})")], fee_rate=fee_rate,
-                           title=f"funded pqln node {name} from the P2MR wallet")
-    except LockError as e:
-        sys.exit(f"error: {e}")
+    res = pqwallet.pay(ctx, [Payment(spk, sats, f"{addr} (pqln node {name})")], fee_rate=fee_rate,
+                       title=f"funded pqln node {name} from the P2MR wallet")
     res.setdefault("next", []).append("pqln counts confirmed coins only: wait one block before `open`")
-    report.emit(res)
+    return res
 
 
 def _opt(rest, flag, default=None):
@@ -247,65 +271,233 @@ def _opt(rest, flag, default=None):
     return rest[:i] + rest[i + 2:], rest[i + 1]
 
 
-def open_from_wallet(cfg, name, peer_id, sats, fee_rate=1.0, close_to="wallet", dry_run=False):
-    """A channel whose funding transaction spends this repo's P2MR wallet directly (pqln openext/fundext).
-
-    1. plan the funding payment against a stand-in P2MR output: checks the coins and fee, signs nothing;
-    2. openext: the nodes negotiate and alice's node returns the channel's funding address;
-    3. plan the real payment to it and hand the unsigned transaction to the node (fundext): the nodes
-       exchange commitment signatures for its txid, so the channel can always be closed;
-    4. only then sign it with the wallet's SHRINCS key, check it with testmempoolaccept and broadcast it."""
-    from . import pqwallet, report
+def resolve_dest(ctx, dest, node=None):
+    """(scriptPubKey or None, label) for a destination of channel or node-wallet coins:
+    "wallet" = ctx's P2MR wallet, "node" = the node's own P2MR wallet (None), a wallet name, or a tb1z address."""
     from .locks import common
-    from .locks.common import Ctx, LockError, Payment
+    from .locks.common import Lock
+    if dest in (None, "", "wallet"):
+        w = common.wallet_lock(ctx)
+        return w.spk, f"P2MR wallet ({w.name}) {w.address}"
+    if dest == "node":
+        return None, f"node {node}'s own P2MR wallet"
+    if not dest.startswith("tb1") and Lock.exists(ctx.cfg, dest):
+        lk = Lock.load(ctx.cfg, dest)
+        if lk.type not in common.WALLET_TYPES:
+            raise PqlnError(f"{dest} is a {lk.type} lock, not a P2MR wallet")
+        return lk.spk, f"P2MR wallet ({lk.name}) {lk.address}"
+    spk = ctx.node.address_spk(dest)
+    common.require_p2mr(spk, "the destination")
+    return spk, dest
 
-    ctx = Ctx(cfg, as_json=False, dry_run=dry_run, stateless=False, broadcast_via=cfg.broadcast)
-    try:
-        wallet = common.wallet_lock(ctx)
-        if close_to == "wallet":
-            close_spk, close_label = wallet.spk, f"{wallet.address} (this repo's P2MR wallet)"
-        elif close_to == "node":
-            close_spk, close_label = None, f"node {name}'s own P2MR wallet"
-        else:
-            close_spk = ctx.node.address_spk(close_to)
-            common.require_p2mr(close_spk, "--close-to")
-            close_label = close_to
-        stand_in = bytes([0x52, 0x20]) + bytes(32)  # same size as the channel's P2MR funding output
-        preview = pqwallet.plan_pay(ctx, [Payment(stand_in, sats, "channel funding")], fee_rate=fee_rate)
-        coins = ", ".join(f"{u.outpoint} ({u.sats} sats)" for u in preview["coins"])
-        if dry_run:
-            report.emit({"title": f"channel funding preview (dry run): nothing negotiated or signed",
-                         "node": name, "peer": peer_id, "capacity": f"{sats} sats",
-                         "spends": coins, "fee": f"{preview['fee']} sats at {fee_rate:g} sat/vB",
-                         "change": f"{wallet.address} (P2MR wallet)", "close_to": close_label,
-                         "next": [f"./pqln open {name} {peer_id} {sats}" + (f" --close-to {close_to}"
-                                                                           if close_to != "wallet" else "")]})
-            return
-        req = _call(name, "openext", peer_id, sats, close_spk.hex() if close_spk else "", timeout=120)
-        spk = bytes.fromhex(req["funding_spk"])
-        if not common.is_p2mr_spk(spk):
-            raise LockError(f"node returned a non-P2MR funding output {req['funding_address']}")
-        plan = pqwallet.plan_pay(ctx, [Payment(spk, sats, f"{req['funding_address']} (channel funding)")],
-                                 fee_rate=fee_rate)
-        txid = plan["tx"].txid_hex
-        opened = _call(name, "fundext", req["channel_id"], plan["tx"].serialize_without_witness().hex(),
-                       timeout=600)
-        if opened["funding_txid"] != txid:
-            raise LockError(f"node committed to {opened['funding_txid']}, not the planned {txid}; nothing signed")
-        # Commitments are signed both ways for this txid: now the funding transaction may be signed.
-        res = pqwallet.sign_plan(ctx, plan, strict=False, title=f"channel funded from the P2MR wallet ({name})",
-                                 extra={"channel_id": req["channel_id"],
-                                        "funding_output": f"{txid}:{opened['funding_vout']} "
-                                                          f"({sats} sats to {req['funding_address']})",
-                                        "close_to": close_label})
-    except LockError as e:
-        sys.exit(f"error: {e}")
-    except RuntimeError as e:  # the node refused (pqln control error)
-        sys.exit(f"error from node {name}: {e}")
+
+def node_ids():
+    """{node_id: name} of the local nodes that are running."""
+    out = {}
+    for n in node_names():
+        if _pid(n):
+            try:
+                out[_call(n, "getinfo")["node_id"]] = n
+            except (OSError, RuntimeError):
+                pass
+    return out
+
+
+def resolve_peer(peer):
+    """A node_id, or a local node's name -> its node_id."""
+    if peer in node_names():
+        if not _pid(peer):
+            raise PqlnError(f"node {peer} is not running: ./pqln start {peer}")
+        return _call(peer, "getinfo")["node_id"]
+    if len(peer) != 64:
+        raise PqlnError(f"{peer!r} is neither a node_id (64 hex) nor a local pqln node")
+    return peer
+
+
+def ensure_connected(name, peer_id):
+    """Connect node NAME to a local peer if it is not connected (nodes do not reconnect after a restart)."""
+    if peer_id in _call(name, "getinfo")["peers"]:
+        return False
+    local = node_ids().get(peer_id)
+    if local is None:
+        raise PqlnError(f"{name} is not connected to {peer_id[:16]}…: ./pqln cli {name} connect HOST PORT")
+    _call(name, "connect", "127.0.0.1", _port(local, "peer"), timeout=30)
+    return True
+
+
+def plan_open(ctx, name, peer, sats, fee_rate=1.0, close_to="wallet"):
+    """Check a channel open funded from ctx's P2MR wallet; nothing is negotiated or signed.
+    Returns the preview the confirmation shows; open_channel() then carries it out."""
+    from . import pqwallet
+    from .locks import common
+    from .locks.common import Payment
+
+    if not _pid(name):
+        raise PqlnError(f"node {name} is not running: ./pqln start {name}")
+    peer_id = resolve_peer(peer)
+    wallet = common.wallet_lock(ctx)
+    close_spk, close_label = resolve_dest(ctx, close_to, name)
+    stand_in = bytes([0x52, 0x20]) + bytes(32)  # same size as the channel's P2MR funding output
+    plan = pqwallet.plan_pay(ctx, [Payment(stand_in, sats, "channel funding")], fee_rate=fee_rate)
+    peer_name = node_ids().get(peer_id)
+    return {"node": name, "peer_id": peer_id, "peer": peer_name or peer_id[:16] + "…", "sats": int(sats),
+            "fee_rate": float(fee_rate), "close_spk": close_spk, "close_label": close_label,
+            "wallet": wallet.name, "wallet_address": wallet.address,
+            "spends": [f"{u.outpoint} ({u.sats:,} sats{', ' + u.lock.name if u.lock else ''})" for u in plan["coins"]],
+            "fee": plan["fee"], "change": sum(u.sats for u in plan["coins"]) - sats - plan["fee"]}
+
+
+def preview_lines(op):
+    return [f"node {op['node']} opens a {op['sats']:,} sat channel with {op['peer']}",
+            f"funded in one transaction from P2MR wallet ({op['wallet']}) {op['wallet_address']}",
+            "spends " + "; ".join(op["spends"]),
+            f"fee about {op['fee']:,} sats at {op['fee_rate']:g} sat/vB; change {op['change']:,} sats back to the wallet",
+            f"when the channel closes, {op['node']}'s share goes to {op['close_label']}",
+            "order: negotiate, sign both commitments for the funding txid, then sign and broadcast it"]
+
+
+def open_channel(ctx, op, progress=lambda text: None):
+    """A channel whose funding transaction spends ctx's P2MR wallet directly (pqln openext/fundext).
+
+    1. openext: the nodes negotiate and the node returns the channel's funding address;
+    2. plan the payment to it and hand the unsigned transaction to the node (fundext): the nodes
+       exchange commitment signatures for its txid, so the channel can always be closed;
+    3. only then sign it with the wallet's SHRINCS key, check it with testmempoolaccept and broadcast it."""
+    from . import pqwallet
+    from .locks import common
+    from .locks.common import LockError, Payment
+
+    name = op["node"]
+    if ensure_connected(name, op["peer_id"]):
+        progress(f"connected {name} to {op['peer']}")
+    progress("negotiating the channel (openext)…")
+    req = _call(name, "openext", op["peer_id"], op["sats"], op["close_spk"].hex() if op["close_spk"] else "",
+                timeout=120)
+    spk = bytes.fromhex(req["funding_spk"])
+    if not common.is_p2mr_spk(spk):
+        raise LockError(f"node returned a non-P2MR funding output {req['funding_address']}")
+    plan = pqwallet.plan_pay(ctx, [Payment(spk, op["sats"], f"{req['funding_address']} (channel funding)")],
+                             fee_rate=op["fee_rate"])
+    txid = plan["tx"].txid_hex
+    progress("exchanging commitment signatures for the funding txid (fundext)…")
+    opened = _call(name, "fundext", req["channel_id"], plan["tx"].serialize_without_witness().hex(), timeout=600)
+    if opened["funding_txid"] != txid:
+        raise LockError(f"node committed to {opened['funding_txid']}, not the planned {txid}; nothing signed")
+    progress("signing the funding transaction with the wallet's SHRINCS key…")
+    # Commitments are signed both ways for this txid: now the funding transaction may be signed.
+    res = pqwallet.sign_plan(ctx, plan, strict=False, title=f"channel of {name} funded from P2MR wallet ({op['wallet']})",
+                             extra={"channel_id": req["channel_id"],
+                                    "funding_output": f"{txid}:{opened['funding_vout']} "
+                                                      f"({op['sats']} sats to {req['funding_address']})",
+                                    "close_to": op["close_label"]})
     res.setdefault("next", []).extend([
         f"the channel is usable after 1 confirmation: ./pqln cli {name} listchannels",
-        f"close: ./pqln cli {name} close {req['channel_id']} pqc"])
-    report.emit(res)
+        f"close: ./pqln close {name} {req['channel_id'][:16]}"])
+    return res
+
+
+def channel(name, cid):
+    rows = [c for c in _call(name, "listchannels", timeout=20) if c["channel_id"].startswith(cid)]
+    if len(rows) != 1:
+        raise PqlnError(f"{'no' if not rows else 'more than one'} channel of {name} matches {cid!r}")
+    return rows[0]
+
+
+def close_channel(ctx, name, cid, *, force=False, dest=None, progress=lambda text: None):
+    """Close a channel: cooperatively (one transaction paying both sides) or by force (this node's
+    commitment; its outputs are swept after the CSV delay). dest first redirects this side's share and sweeps."""
+    if not _pid(name):
+        raise PqlnError(f"node {name} is not running: ./pqln start {name}")
+    ch = channel(name, cid)
+    cid = ch["channel_id"]
+    res = {"title": f"{'force-closed' if force else 'closed'} channel {cid[:16]}… of {name}", "channel_id": cid}
+    if dest is not None:
+        spk, label = resolve_dest(ctx, dest, name)
+        _call(name, "setcloseto", cid, spk.hex() if spk else "", timeout=20)
+        res["pays"] = label
+        progress(f"{name}'s share will go to {label}")
+    if force:
+        progress("broadcasting the commitment transaction…")
+        r = _call(name, "forceclose", cid, timeout=300)
+        res.update(commitment_txid=r["txid"], vsize=r.get("vsize"),
+                   next=[f"after the CSV delay, node {name} sweeps its outputs automatically (to the same destination)",
+                         report_confirmation()])
+        res["links"] = {"tx": ctx.cfg.tx_url(r["txid"])}
+    else:
+        if ensure_connected(name, ch["peer_id"]):
+            progress("reconnected to the peer")
+        progress("negotiating the cooperative close…")
+        r = _call(name, "close", cid, "pqc", timeout=300)
+        res.update(closing_txid=r["closing_txid"], vsize=r.get("vsize"), next=[report_confirmation()])
+        res["links"] = {"tx": ctx.cfg.tx_url(r["closing_txid"])}
+        _record_close(ctx, r["closing_txid"])
+    return res
+
+
+def report_confirmation():
+    from . import report
+    return report.confirmation_hint()
+
+
+def _record_close(ctx, txid):
+    """Note close outputs that pay our P2MR wallets, so they are spendable before the explorer sees them."""
+    from . import pqwallet
+    from .locks import common
+    tx = pqwallet._fetch_tx(ctx, txid)
+    if tx is not None:
+        common.record_outputs(ctx, tx)
+
+
+def withdraw(ctx, name, dest="wallet", sats=None, fee_rate=None):
+    """Move coins out of node NAME's own P2MR wallet to a P2MR output (default: ctx's P2MR wallet)."""
+    if not _pid(name):
+        raise PqlnError(f"node {name} is not running: ./pqln start {name}")
+    spk, label = resolve_dest(ctx, dest, name)
+    if spk is None:
+        raise PqlnError("withdraw needs a destination other than the node's own wallet")
+    params = [spk.hex(), str(sats) if sats else "all"] + ([str(int(fee_rate))] if fee_rate else [])
+    r = _call(name, "withdraw", *params, timeout=300)
+    _record_close(ctx, r["txid"])
+    return {"title": f"moved {r['sat']:,} sats from node {name}'s P2MR wallet", "to": label, "txid": r["txid"],
+            "fee": f"{r['fee_sat']} sats, {r['vsize']} vB, {r['inputs']} input(s)",
+            "links": {"tx": ctx.cfg.tx_url(r["txid"])}, "next": [report_confirmation()]}
+
+
+def _cli(f):
+    """Run a library call for the command line: errors become an exit message, results are printed."""
+    from . import report
+    from .keystore import KeystoreError
+    from .locks.common import LockError
+    from .node import NodeError
+    try:
+        res = f()
+    except (PqlnError, LockError, NodeError, KeystoreError, ValueError) as e:
+        sys.exit(f"error: {e}")
+    except RuntimeError as e:  # the node refused (pqln control error)
+        sys.exit(f"error from the node: {e}")
+    except OSError as e:
+        sys.exit(f"error: node not reachable: {e}")
+    if res is not None:
+        report.emit(res)
+
+
+def _open_cli(cfg, rest):
+    rest, fee_rate = _opt(rest, "--fee-rate", "1")
+    rest, close_to = _opt(rest, "--close-to", "wallet")
+    rest, wallet = _opt(rest, "--from", None)
+    rest, dry_run = _opt(rest, "--dry-run", False)
+    ctx = _ctx(cfg, dry_run, wallet)
+    name, peer, sats = rest[0], rest[1], int(rest[2])
+
+    def go():
+        op = plan_open(ctx, name, peer, sats, float(fee_rate), close_to)
+        if dry_run:
+            return {"title": "channel funding preview (dry run): nothing negotiated or signed",
+                    "preview": preview_lines(op),
+                    "next": [f"./pqln open {name} {peer} {sats}" + (f" --close-to {close_to}" if close_to != "wallet"
+                                                                    else "")]}
+        return open_channel(ctx, op, progress=lambda t: print(t, file=sys.stderr))
+    _cli(go)
 
 
 def main(argv=None):
@@ -334,22 +526,31 @@ def main(argv=None):
         name = rest[0]
         args = [py, "-m", "pqln.node", *node_argv(cfg, name, _saved_options(name, rest[1:]))]
     elif cmd == "cli" and len(rest) >= 2:
-        args = [py, "-m", "pqln.cli", "--control", str(control_port(rest[0])), *rest[1:]]
+        try:
+            args = [py, "-m", "pqln.cli", "--control", str(control_port(rest[0])), *rest[1:]]
+        except PqlnError as e:
+            sys.exit(str(e))
     elif cmd == "fund" and len(rest) >= 2:
-        fee_rate = 1.0
-        if "--fee-rate" in rest:
-            i = rest.index("--fee-rate")
-            fee_rate = float(rest[i + 1])
-            rest = rest[:i] + rest[i + 2:]
-        dry_run = "--dry-run" in rest
-        rest = [a for a in rest if a != "--dry-run"]
-        fund(cfg, rest[0], int(rest[1]), fee_rate, dry_run)
+        rest, fee_rate = _opt(rest, "--fee-rate", "1")
+        rest, dry_run = _opt(rest, "--dry-run", False)
+        rest, wallet = _opt(rest, "--from", None)
+        _cli(lambda: fund(_ctx(cfg, dry_run, wallet), rest[0], int(rest[1]), float(fee_rate)))
         return 0
     elif cmd == "open" and len(rest) >= 3:
-        rest, fee_rate = _opt(rest, "--fee-rate", "1")
-        rest, close_to = _opt(rest, "--close-to", "wallet")
-        rest, dry_run = _opt(rest, "--dry-run", False)
-        open_from_wallet(cfg, rest[0], rest[1], int(rest[2]), float(fee_rate), close_to, dry_run)
+        _open_cli(cfg, rest)
+        return 0
+    elif cmd == "close" and len(rest) >= 2:
+        rest, force = _opt(rest, "--force", False)
+        rest, dest = _opt(rest, "--to", None)
+        _cli(lambda: close_channel(_ctx(cfg), rest[0], rest[1], force=force, dest=dest,
+                                   progress=lambda t: print(t, file=sys.stderr)))
+        return 0
+    elif cmd == "withdraw" and rest:
+        rest, dest = _opt(rest, "--to", "wallet")
+        rest, sats = _opt(rest, "--sats", None)
+        rest, fee_rate = _opt(rest, "--fee-rate", None)
+        _cli(lambda: withdraw(_ctx(cfg), rest[0], dest, int(sats) if sats else None,
+                              float(fee_rate) if fee_rate else None))
         return 0
     elif cmd == "run" and rest:
         script = rest[0] if os.path.isabs(rest[0]) else os.path.join(PQLN_DIR, rest[0])

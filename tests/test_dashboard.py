@@ -118,11 +118,40 @@ class TestDashboard(unittest.TestCase):
         node = snap["lightning"]["nodes"][0]
         self.assertEqual((node["name"], node["running"], node["proposal"]), ("alice", False, "hashcover"))
         ch = snap["lightning"]["channels"][0]
-        self.assertEqual((ch["local"], ch["remote"], ch["close_to"]), (490_000, 10_000, "the stx P2MR wallet"))
+        self.assertEqual((ch["local"], ch["remote"], ch["close_to"]), (490_000, 10_000, "P2MR wallet (wallet)"))
         self.assertEqual(snap["balances"]["lightning_local"], 490_000)
         cols, rows, det, _ = dash.table(snap, "Lightning")
         self.assertEqual(rows[0][2], "NORMAL")
         self.assertIn("close", det(0)[-1])
+
+    def test_named_wallets_addresses_and_psbts(self):
+        from shrincstx import pqwallet, psbt
+        pqwallet.create_wallet(self.ctx, "savings")
+        pqwallet.new_address(self.ctx, label="shop")
+        addr1 = pqwallet.addresses(self.ctx, self.wallet)[1]
+        savings = common.wallet_lock(pqwallet.ctx_for(self.ctx, "savings"))
+        self.node.add_utxo("aa" * 32, 0, 100_000, self.wallet.spk, 5)
+        self.node.add_utxo("bb" * 32, 0, 40_000, addr1.spk, 2)
+        self.node.add_utxo("cc" * 32, 0, 70_000, savings.spk, 1)
+        ps, _ = psbt.create(self.ctx, [common.Payment(savings.spk, 20_000, savings.address)])
+        psbt.save(self.ctx.cfg, ps)
+        snap = dash.Collector(self.ctx).collect()
+        self.assertEqual(snap["errors"], [])
+        ws = {w["name"]: w for w in snap["wallets"]}
+        self.assertEqual((ws["wallet"]["confirmed"], ws["wallet"]["coins"], len(ws["wallet"]["addresses"])),
+                         (140_000, 2, 2))
+        self.assertEqual((ws["savings"]["confirmed"], ws["savings"]["default"]), (70_000, False))
+        self.assertEqual(snap["balances"]["p2mr_wallet_confirmed"], 210_000)
+        at_addr = [c for c in snap["p2mr"] if c["outpoint"] == "bb" * 32 + ":0"][0]
+        self.assertEqual((at_addr["name"], at_addr["kind"], at_addr["wallet"]), ("wallet", "wallet address #1", "wallet"))
+        self.assertIn("label: shop", at_addr["details"])
+        cols, rows, det, _ = dash.table(snap, "Wallets")
+        self.assertEqual(rows[0][0], "wallet *")
+        self.assertTrue(any("(shop)" in line for line in det(0)))
+        cols, rows, det, items = dash.table(snap, "PSBTs")
+        self.assertEqual((items[0]["status"], items[0]["wallet"], items[0]["txid"]), ("unsigned", "wallet", ps.txid))
+        self.assertIn("Other P2MR wallets", [t for t, _ in dash.overview_lines(snap)])
+        json.dumps(snap)
 
     def test_low_counters_and_retired_warnings(self):
         ks = self.ctx.keystore
