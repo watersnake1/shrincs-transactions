@@ -153,6 +153,34 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("Other P2MR wallets", [t for t, _ in dash.overview_lines(snap)])
         json.dumps(snap)
 
+    def test_locks_view(self):
+        from shrincstx.locks import multisig, pwlock
+        pwlock.new(self.ctx, "bounty", "sig", random=True, recovery_blocks=10)
+        pw = Lock.load(self.ctx.cfg, "bounty")
+        pubs = [multisig.keygen(self.ctx, f"c{i}")["public_file"] for i in (1, 2)]
+        multisig.new(self.ctx, "vault", pubs, 2, recovery_blocks=3)
+        ms = Lock.load(self.ctx.cfg, "vault")
+        self.node.add_utxo("aa" * 32, 0, 60_000, pw.spk, 12)
+        self.node.add_utxo("bb" * 32, 0, 90_000, ms.spk, 1)
+        multisig.prepare(self.ctx, "vault")
+        snap = dash.Collector(self.ctx).collect()
+        self.assertEqual(snap["errors"], [])
+        lk = {x["name"]: x for x in snap["locks"]}
+        self.assertEqual(set(lk), {"bounty", "vault"})  # wallets are not locks here
+        self.assertEqual((lk["bounty"]["policy"], lk["bounty"]["confirmed"], lk["bounty"]["recovery"]),
+                         ("password + owner sig", 60_000, "open"))
+        self.assertEqual((lk["vault"]["policy"], lk["vault"]["recovery"]), ("holder + 2 of 2", "in 2 blk"))
+        self.assertTrue(lk["vault"]["request"]["live"])
+        self.assertEqual(lk["vault"]["request"]["signatures"], 0)
+        cols, rows, det, items = dash.table(snap, "Locks")
+        i = [x["name"] for x in items].index("vault")
+        self.assertIn("0 of 2 co-signature(s)", det(i)[2])
+        self.assertIn("Locks (P2MR: password, multisig, attest)", [t for t, _ in dash.overview_lines(snap)])
+        self.assertIn("== Locks (2)", dash.render_text(snap))
+        menu = dash.Dashboard(self.ctx)._lock_menu(lk["vault"])
+        self.assertTrue(menu[0][0].startswith("Continue the signing request"))
+        json.dumps(snap)
+
     def test_low_counters_and_retired_warnings(self):
         ks = self.ctx.keystore
         data = ks._read()

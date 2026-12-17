@@ -1,4 +1,5 @@
 """Offline tests of the dashboard's interactive actions, driven by scripted answers instead of curses."""
+import json
 import os
 import sys
 import unittest
@@ -119,6 +120,114 @@ class TestActions(unittest.TestCase):
         self.assertTrue(os.path.exists(res["file"]))
         self.run_action("psbt_delete", res["file"], confirms=[True])
         self.assertFalse(os.path.exists(res["file"]))
+
+    # ------------------------------------------------------------ locks
+    FUND = {"wallet": "wallet", "sats": "200000", "fee_rate": "1"}
+
+    def test_password_lock_random_create_fund_spend(self):
+        form = {"name": "bounty", "variant": "sig", "secret": "random", "recovery": "5", **self.FUND}
+        res, io = self.run_action("new_pwlock", forms=[form], confirms=[True, True])
+        lock = common.Lock.load(self.ctx.cfg, "bounty")
+        self.assertIn("funded with 200,000 sats", res["title"])
+        self.assertIn("32 random bytes", "\n".join(io.confirmed[0][1]))
+        fund_tx = tx_from_hex(self.node.sent[-1])
+        vout = [i for i, o in enumerate(fund_tx.vout) if bytes(o.scriptPubKey) == lock.spk]
+        self.assertEqual([fund_tx.vout[i].nValue for i in vout], [200_000])
+        self.assertEqual(lock.data["fundings"][0]["txid"], fund_tx.txid_hex)
+        # spend with the stored secret back into the wallet
+        res, io = self.run_action("pwlock_spend", "bounty", forms=[{"source": "stored", "dest": "wallet"}],
+                                  confirms=[True])
+        tx = tx_from_hex(self.node.sent[-1])
+        self.assertEqual(f"{tx.vin[0].prevout.hash:064x}", fund_tx.txid_hex)
+        self.assertEqual([bytes(o.scriptPubKey) for o in tx.vout], [self.wallet.spk])
+        self.assertIn("password becomes public", "\n".join(io.confirmed[0][1]))
+        self.assertEqual(len(tx.wit.vtxinwit[0].scriptWitness.stack), 4)  # sig, pw, script, cb
+
+    def test_password_lock_typed_checks_and_unfunded(self):
+        base = {"name": "pw", "variant": "bare", "secret": "typed", "recovery": "1", "wallet": ""}
+        _, io = self.run_action("new_pwlock", forms=[
+            {**base, "password": "correct horse", "again": "correct hors"},
+            {**base, "secret": "random", "password": "x"},
+            {**base, "password": " correct horse ", "again": " correct horse "}], confirms=[True])
+        self.assertIn("differ", io.errors[0])
+        self.assertIn("only with", io.errors[1])
+        confirm = "\n".join(io.confirmed[0][1])
+        self.assertIn("competing spend", confirm)
+        self.assertIn("guessed offline", confirm)
+        self.assertEqual(self.node.sent, [])
+        self.assertEqual(common.Lock.load(self.ctx.cfg, "pw").data["params"]["password_sha256"],
+                         __import__("hashlib").sha256(b" correct horse ").hexdigest())  # spaces kept
+        with self.assertRaisesRegex(common.LockError, "no unspent output"):
+            self.run_action("pwlock_spend", "pw")
+        self.run_action("fund_lock", "pw", forms=[{**self.FUND, "sats": "50000"}], confirms=[True])
+        dest = segwit_addr.encode_segwit_address("tb", 1, b"\x42" * 32)
+        _, io = self.run_action("pwlock_spend", "pw", forms=[
+            {"password": "correct horse", "dest": "=addr", "to": dest},
+            {"password": " correct horse ", "dest": "wallet", "to": dest},
+            {"password": " correct horse ", "dest": "=addr", "to": dest, "sats": "10000"}], confirms=[True])
+        self.assertIn("wrong password", io.errors[0])
+        self.assertIn("a wallet takes everything", io.errors[1])
+        self.assertIn("NOT quantum-safe", "\n".join(io.confirmed[0][1]))
+        tx = tx_from_hex(self.node.sent[-1])
+        self.assertEqual([o.nValue for o in tx.vout][0], 10_000)
+        self.assertEqual(bytes(tx.vout[1].scriptPubKey), self.wallet.spk)
+        self.assertEqual(len(tx.wit.vtxinwit[0].scriptWitness.stack), 3)  # pw, script, cb
+
+    def test_password_lock_recover(self):
+        form = {"name": "r", "variant": "sig", "secret": "random", "recovery": "3", **self.FUND}
+        self.run_action("new_pwlock", forms=[form], confirms=[True, True])
+        lock = common.Lock.load(self.ctx.cfg, "r")
+        with self.assertRaisesRegex(common.LockError, "unlocks after 3 confirmations"):
+            self.run_action("pwlock_recover", "r")
+        f = lock.data["fundings"][0]
+        sats, spk, _ = self.node.utxos[(f["txid"], f["vout"])]
+        self.node.add_utxo(f["txid"], f["vout"], sats, spk, confirmations=3)
+        self.run_action("pwlock_recover", "r", forms=[{"dest": "wallet"}], confirms=[True])
+        tx = tx_from_hex(self.node.sent[-1])
+        self.assertEqual(tx.vin[0].nSequence, 3)
+
+    def test_new_password_lock_refuses_a_wallet_that_cannot_pay(self):
+        form = {"name": "big", "variant": "sig", "secret": "random", "recovery": "5", **self.FUND}
+        with self.assertRaises(actions.Cancelled):
+            _, io = self.run_action("new_pwlock", forms=[{**form, "sats": "5000000"}, None])
+        self.assertFalse(common.Lock.exists(self.ctx.cfg, "big"))
+
+    def test_multisig_all_local_keys(self):
+        form = {"name": "vault", "threshold": "2", "local": "3", "external": "", "kind": "shrincs",
+                "recovery": "10", **self.FUND}
+        res, io = self.run_action("new_multisig", forms=[{**form, "threshold": "4"}, form], confirms=[True, True])
+        self.assertIn("at most the 3", io.errors[0])
+        lock = common.Lock.load(self.ctx.cfg, "vault")
+        self.assertEqual([lock.data["keys"][f"cosigner{i}"]["id"] for i in (1, 2, 3)],
+                         ["vault-cosigner1", "vault-cosigner2", "vault-cosigner3"])
+        self.assertIn("funded with 200,000 sats", res["title"])
+        res, io = self.run_action("multisig_spend", "vault", forms=[{"leaf": "A", "dest": "wallet"}],
+                                  confirms=[True, True])
+        self.assertIn("vault-cosigner1, vault-cosigner2", "\n".join(io.confirmed[0][1]))
+        tx = tx_from_hex(self.node.sent[-1])
+        stack = tx.wit.vtxinwit[0].scriptWitness.stack
+        self.assertEqual([len(x) > 0 for x in stack[:4]], [False, True, True, True])  # c3 empty, c2, c1, holder
+        self.assertEqual(res["cosigners_signed"], [1, 2])
+
+    def test_multisig_with_an_outside_cosigner(self):
+        from shrincstx.keystore import Keystore
+        from shrincstx.locks import multisig
+        ks2 = Keystore(os.path.join(self.tmp.name, "carol.json"))
+        pub = multisig.keygen(self.ctx, "carol", ks=ks2, out=os.path.join(self.tmp.name, "carol.pub.json"))
+        form = {"name": "joint", "threshold": "2", "local": "1", "external": pub["public_file"], "kind": "shrincs",
+                "recovery": "10", **self.FUND}
+        self.run_action("new_multisig", forms=[form], confirms=[True, True])
+        res, _ = self.run_action("multisig_spend", "joint", forms=[{"leaf": "A", "dest": "wallet"}], confirms=[True])
+        self.assertIn("1 of 2 co-signature(s), waiting", res["title"])
+        sent = len(self.node.sent)
+        multisig.cosign(self.ctx, res["request"], "carol", ks=ks2, yes=True)
+        lock = common.Lock.load(self.ctx.cfg, "joint")
+        with open(res["request"]) as f:
+            self.assertEqual(sorted(actions.Actions.request_signatures(lock, json.load(f))), [0, 1])
+        res, io = self.run_action("multisig_continue", "joint", confirms=[True])
+        self.assertEqual(len(io.confirmed), 1)  # nothing left to co-sign here: straight to finalize
+        self.assertEqual(len(self.node.sent), sent + 1)
+        self.assertEqual(res["cosigners_signed"], [1, 2])
 
     def test_close_channel_to_a_chosen_wallet(self):
         pqwallet.create_wallet(self.ctx, "savings")

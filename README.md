@@ -260,17 +260,18 @@ It and every wallet payment warn once 10 or fewer are left.
 
 ### 4.5 The dashboard
 
-`./stx dash` opens a terminal dashboard (curses) with seven views:
+`./stx dash` opens a terminal dashboard (curses) with eight views:
 
 | Key | View | Shows |
 |---|---|---|
 | `1` | Overview | Balances, broken down below, plus the main wallet, the other wallets and chain status, with any warnings (classical coins, low counters, coins in a retired wallet) |
 | `2` | Wallets | Every P2MR wallet: key type, confirmed and unconfirmed balance, coins, stateful signatures left, and its addresses |
-| `3` | P2MR outputs | Every P2MR coin this repo holds: wallets and their addresses, locks, retired wallets, pqln wallets and Lightning channel funding outputs. Each shows its confirmations and whether leaf A or the leaf B recovery is open. The detail pane adds the leaf scripts, keys and counters. |
-| `4` | Classical outputs | Coins in bitcoind's bridge wallet (P2TR/P2WPKH, not quantum-safe) |
-| `5` | Lightning | Each pqln node's channels: peer, state, capacity, local and remote balance, HTLCs, who funded it, where closes pay |
-| `6` | Addresses | Every address: wallets, locks, pqln wallets, channel outputs and bitcoind's addresses, each with its type, whether it is quantum-safe, and what it holds |
-| `7` | PSBTs | The PSBTs in `psbts/`: status (unsigned, signed k/n, ready, broadcast), amounts, fee, wallet |
+| `3` | Locks | Password, multisig and attestation locks: policy, balance, coins, when leaf B recovery opens, and a multisig lock's pending signing request with its co-signature count |
+| `4` | P2MR outputs | Every P2MR coin this repo holds: wallets and their addresses, locks, retired wallets, pqln wallets and Lightning channel funding outputs. Each shows its confirmations and whether leaf A or the leaf B recovery is open. The detail pane adds the leaf scripts, keys and counters. |
+| `5` | Classical outputs | Coins in bitcoind's bridge wallet (P2TR/P2WPKH, not quantum-safe) |
+| `6` | Lightning | Each pqln node's channels: peer, state, capacity, local and remote balance, HTLCs, who funded it, where closes pay |
+| `7` | Addresses | Every address: wallets, locks, pqln wallets, channel outputs and bitcoind's addresses, each with its type, whether it is quantum-safe, and what it holds |
+| `8` | PSBTs | The PSBTs in `psbts/`: status (unsigned, signed k/n, ready, broadcast), amounts, fee, wallet |
 
 The Overview's balances are split into:
 
@@ -283,7 +284,7 @@ The Overview's balances are split into:
 
 plus the quantum-safe and overall totals.
 
-Navigation: `Tab` or `1`–`7` switch view, `↑`/`↓` (or `j`/`k`) and PgUp/PgDn select a row, the
+Navigation: `Tab` or `1`–`8` switch view, `↑`/`↓` (or `j`/`k`) and PgUp/PgDn select a row, the
 pane at the bottom shows the selected row's details, `r` refreshes now, and `q` quits. The
 dashboard refreshes itself every 60 s (`--interval N`).
 
@@ -299,6 +300,10 @@ them all.
 | `s` | Send from a wallet: sign with SHRINCS and broadcast now. A destination that is not P2MR is flagged |
 | `p` | Create a PSBT from a wallet, to sign later (see 4.7). On the PSBTs view, `Enter` signs it, broadcasts it, shows its base64 or deletes it |
 | `i` | Import a PSBT (paste base64 or give a file) |
+| `l` | New password-locked output (see 7): password plus the owner's signature, or the password alone (a bounty); 32 random bytes kept in the keystore, or a password you type (shown as dots, stored nowhere); the owner's recovery delay; and, optionally, the amount to fund it with from a P2MR wallet |
+| `x` | New multisig output (see 9): k of n co-signers plus a new holder key. Co-signer keys can be made here (in this keystore, for testing) or given as pubkey hex or `.pub.json` files from `stx multisig keygen`. Funded from a P2MR wallet if you choose |
+| `f` | Fund the selected lock from a P2MR wallet |
+| | On the Locks view, `Enter` spends the selected lock. A password lock spends with the password (leaf A) or goes back to its owner after the delay (leaf B). A multisig lock gets a signing request, is co-signed with any co-signer keys in this keystore, then the holder signs and it is broadcast. If other co-signers must sign, drop their `.sig.json` files in `locks/` and choose *Continue the signing request*. Spends go to a P2MR wallet unless you type an address |
 | `o` | Open a Lightning channel funded in one transaction from a P2MR wallet (see 15). The peer is connected first if needed |
 | `c` | Close the selected channel, cooperatively or by force. You choose where your share goes: a P2MR wallet, or the node's own P2MR wallet |
 | `w` | Move a pqln node's own P2MR wallet coins (sweeps of force-closed channels, for example) into a P2MR wallet |
@@ -758,7 +763,7 @@ To repeat all of this in one run, use `python3 tests/live_signet.py --broadcast`
 ## 12. Tests
 
 ```bash
-python3 -m unittest discover tests        # 117 tests, offline, ~155 s
+python3 -m unittest discover tests        # 124 tests, offline, ~185 s
 ```
 
 The tests use a fake node and explorer (`tests/fakes.py`), so they run with no node and no
@@ -785,6 +790,10 @@ network. They cover:
 - **Dashboard actions:** each flow driven by scripted answers. Re-prompts, cancelling, declining
   (nothing signed, no counter used), the non-P2MR warning, PSBT create, sign and broadcast, and
   channel close destinations. Open, close and withdraw are run against a fake pqln control port.
+  Password and multisig locks are created, funded and spent from the forms. The tests cover:
+  passwords that differ, keeping spaces, refusing a wallet that cannot pay before any key is made,
+  a wrong password, an early leaf B recovery, all-local multisig co-signing, and a request that
+  waits for an outside co-signer's signature file.
 
 The fakes cannot test consensus itself. That is covered by the live transactions in section 11,
 each accepted by the real node's `testmempoolaccept` first.

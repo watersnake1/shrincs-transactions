@@ -1,13 +1,14 @@
 """Terminal dashboard (curses): the P2MR wallet, every P2MR output this repo holds, classical outputs in
 bitcoind's bridge wallet, balances, addresses, and the pqln Lightning nodes and channels.
 
-  ./stx dash                 interactive: 1-7 or Tab switch view, Up/Down select, r refresh, q quit
+  ./stx dash                 interactive: 1-8 or Tab switch view, Up/Down select, r refresh, q quit
   ./stx dash --once          print one snapshot as text and exit
   ./stx --json dash --once   the snapshot as JSON
 
 Actions (each asks for its input, shows exactly what it will do and waits for a yes):
   n new wallet   a new address   s send   p create PSBT   i import PSBT   o open channel
-  c close channel   w withdraw a node's wallet   Enter: actions for the selected row   m: all actions
+  c close channel   w withdraw a node's wallet   l new password-locked output   x new multisig output
+  f fund the selected lock   Enter: actions for the selected row (spend a lock, sign a PSBT, …)   m: all actions
 
 Everything comes from the local node: one scantxoutset over every P2MR address we own (confirmed coins),
 gettxout for recorded but unconfirmed ones, listunspent for bitcoind's classical wallet, and the pqln
@@ -30,7 +31,7 @@ from .locks import common
 from .locks.common import LockError
 from .node import NodeError
 
-VIEWS = ["Overview", "Wallets", "P2MR outputs", "Classical outputs", "Lightning", "Addresses", "PSBTs"]
+VIEWS = ["Overview", "Wallets", "Locks", "P2MR outputs", "Classical outputs", "Lightning", "Addresses", "PSBTs"]
 LN_LIVE_STATES = ("OPENING", "AWAITING_FUNDING", "NORMAL", "SPLICING", "SHUTDOWN", "CLOSING")
 
 
@@ -112,6 +113,7 @@ class Collector:
         snap["classical"] = self._classical(errors)
         snap["addresses"] = self._addresses(locks, wallet, lightning, coins, errors)
         snap["wallets"] = self._wallets(locks, coins, errors)
+        snap["locks"] = self._locks(locks, wallet, coins)
         snap["psbts"] = self._psbts(errors)
         snap["balances"] = self._balances(snap)
 
@@ -400,6 +402,58 @@ class Collector:
             })
         return out
 
+    def _locks(self, locks, wallet, coins):
+        """Password, multisig and attestation locks, with their coins and (multisig) pending request."""
+        out = []
+        for lk in locks:
+            if lk.type in common.WALLET_TYPES:
+                continue
+            p, rb = lk.data["params"], lk.data.get("recovery_blocks")
+            mine = sorted((c for c in coins if c["address"] == lk.address), key=lambda c: -c["sats"])
+            if lk.type == "pwlock":
+                policy = "password + owner sig" if p.get("variant") == "sig" else "password only (bare)"
+            elif lk.type == "multisig":
+                policy = f"holder + {p['threshold']} of {len(p['cosigners'])}"
+            elif lk.type == "attest":
+                policy = "vault key (attestations)"
+            else:
+                policy = lk.type
+            deepest = max((c["conf"] for c in mine), default=0)
+            if not mine or not rb:
+                recovery = "-"
+            elif deepest >= rb:
+                recovery = "open"
+            else:
+                recovery = f"in {rb - deepest} blk"
+            row = {"name": lk.name, "type": lk.type, "policy": policy, "address": lk.address,
+                   "confirmed": sum(c["sats"] for c in mine if c["conf"] > 0),
+                   "unconfirmed": sum(c["sats"] for c in mine if c["conf"] == 0),
+                   "coins": len(mine), "recovery": recovery, "recovery_open": recovery == "open",
+                   "stored_password": bool(p.get("password_secret")), "request": None, "lock_file": lk.path}
+            details = [f"{c['outpoint']}  {c['sats']:,} sats  {c['conf']} conf" for c in mine] or ["no coins: f funds it"]
+            if lk.type == "multisig":
+                row["request"] = self._request(lk, mine)
+                if row["request"]:
+                    details.insert(0, row["request"]["text"])
+            row["details"] = details + self._lock_owner(lk, wallet)["details"]
+            out.append(row)
+        return out
+
+    def _request(self, lk, mine):
+        path = os.path.join(os.path.dirname(lk.path), f"{lk.name}.request.json")
+        try:
+            with open(path) as f:
+                req = json.load(f)
+        except (OSError, ValueError):
+            return None
+        spent = [f"{s['txid']}:{s['vout']}" for s in req.get("spent_outputs", [])]
+        live = bool(spent) and all(op in {c["outpoint"] for c in mine} for op in spent)
+        n = len(actions_mod.Actions.request_signatures(lk, req))
+        text = (f"signing request {req.get('txid', '?')[:16]}… leaf {req.get('leaf')}: {n} of "
+                f"{req.get('threshold')} co-signature(s)" if live else
+                f"old signing request {req.get('txid', '?')[:16]}… (its coin is spent or gone)")
+        return {"path": path, "live": live, "signatures": n, "text": text}
+
     def _psbts(self, errors):
         out = []
         for path, ps in self._try(errors, "psbts", lambda: psbt.list_files(self.ctx.cfg), []) or []:
@@ -461,6 +515,18 @@ def table(snap, view):
             for addr, idx, label in w["addresses"]:
                 out.append(f"  #{idx} {addr}" + (f"  ({label})" if label else "") + ("  main" if idx == 0 else ""))
             return out
+        return cols, rows, det, items
+    if view == "Locks":
+        cols = [("Lock", 18, "<"), ("Type", 8, "<"), ("Policy", 24, "<"), ("Confirmed", 14, ">"), ("Unconf.", 11, ">"),
+                ("Coins", 5, ">"), ("Recovery", 11, "<"), ("Address", 64, "<")]
+        items = snap.get("locks", [])
+        rows = [[x["name"], x["type"], x["policy"], _fmt(x["confirmed"]), _fmt(x["unconfirmed"]), str(x["coins"]),
+                 x["recovery"], x["address"]] for x in items]
+
+        def det(i):
+            x = items[i]
+            return [f"{x['type']} lock {x['name']}: {x['policy']}; {x['confirmed']:,} sats confirmed, "
+                    f"{x['unconfirmed']:,} unconfirmed", f"address {x['address']}"] + x["details"]
         return cols, rows, det, items
     if view == "PSBTs":
         cols = [("File", 30, "<"), ("Status", 20, ">"), ("In", 3, ">"), ("Out", 3, ">"), ("Paid out", 14, ">"),
@@ -559,6 +625,13 @@ def overview_lines(snap):
         for x in others:
             L.append((f"  {x['name']:<16}{x['confirmed'] + x['unconfirmed']:>16,} sats  {x['coins']} coin(s), "
                       f"{x['counters_left']} signature(s) left  {x['address']}", None))
+        L.append(("", None))
+    lks = snap.get("locks", [])
+    if lks:
+        L.append(("Locks (P2MR: password, multisig, attest)", "head"))
+        for x in lks:
+            L.append((f"  {x['name']:<16}{x['confirmed'] + x['unconfirmed']:>16,} sats  {x['type']:<8} {x['policy']}",
+                      None if x["coins"] else "dim"))
         L.append(("", None))
     ln = snap["lightning"]
     L.append(("Lightning (pqln)", "head"))
@@ -809,12 +882,14 @@ class Dashboard:
                 ("s  Send (sign and broadcast now)", ("send", A.send, w)),
                 ("p  Create a PSBT (sign later)", ("create PSBT", A.psbt_create, w)),
                 ("i  Import a PSBT", ("import PSBT", A.psbt_import)),
+                ("l  New password-locked output", ("new password lock", A.new_pwlock, w)),
+                ("x  New multisig output", ("new multisig", A.new_multisig, w)),
                 ("o  Open a Lightning channel", ("open channel", A.ln_open)),
                 ("w  Move a node's wallet coins to a P2MR wallet", ("withdraw", A.ln_withdraw)),
                 ("   Sweep classical coins into a P2MR wallet", ("sweep", A.sweep_classical))]
         ch = self._channel()
         if ch:
-            opts.insert(6, ("c  Close the selected channel", ("close channel", A.ln_close, ch)))
+            opts.insert(8, ("c  Close the selected channel", ("close channel", A.ln_close, ch)))
         return opts
 
     def _context_menu(self):
@@ -831,6 +906,8 @@ class Dashboard:
                 opts.append(("Broadcast", ("broadcast PSBT", A.psbt_broadcast, p)))
             opts.append(("Delete the file", ("delete PSBT", A.psbt_delete, p)))
             return f"PSBT {item['name']}", opts
+        if view == "Locks":
+            return f"{item['type']} lock {item['name']}", self._lock_menu(item)
         if view == "Lightning":
             return f"Channel {item['channel_id'][:16]}…", [
                 ("Close (cooperative or force; choose where the funds go)", ("close channel", A.ln_close, item)),
@@ -845,9 +922,30 @@ class Dashboard:
                                    ("New receive address", ("new address", A.new_address, w))]
         return "Actions", self._global_menu()
 
+    def _lock_menu(self, x):
+        A, name, opts = self.actions, x["name"], []
+        has = x["coins"] > 0
+        if x["type"] == "pwlock" and has:
+            opts.append(("Spend with the password (leaf A)", ("spend password lock", A.pwlock_spend, name)))
+            opts.append(("Owner takes it back (leaf B)" + ("" if x["recovery_open"] else f", {x['recovery']}"),
+                         ("recover password lock", A.pwlock_recover, name)))
+        if x["type"] == "multisig":
+            req = x.get("request")
+            if req and req["live"]:
+                opts.append((f"Continue the signing request ({req['signatures']} co-signature(s))",
+                             ("multisig request", A.multisig_continue, name)))
+            if has:
+                opts.append(("Spend: new signing request, co-sign, finalize", ("spend multisig", A.multisig_spend, name)))
+        opts.append(("Fund it from a P2MR wallet", ("fund lock", A.fund_lock, name)))
+        if x["type"] == "attest":
+            opts.append((f"(attest from the command line: stx attest attest {name} --text …)", None))
+        opts += [("New password-locked output", ("new password lock", A.new_pwlock)),
+                 ("New multisig output", ("new multisig", A.new_multisig))]
+        return [o for o in opts if o[1] is not None] + [o for o in opts if o[1] is None]
+
     def _menu(self, title, options):
         m = MenuModal(title, options)
-        m.callback = lambda v: v and self._start(v[0], *v[1:])
+        m.callback = lambda v: v and self._start(v[0], *v[1:])  # an info line (value None) does nothing
         self.modal = m
 
     def _hotkey(self, k):
@@ -855,7 +953,8 @@ class Dashboard:
         keys = {ord("n"): ("new wallet", A.new_wallet), ord("a"): ("new address", A.new_address, w),
                 ord("s"): ("send", A.send, w), ord("p"): ("create PSBT", A.psbt_create, w),
                 ord("i"): ("import PSBT", A.psbt_import), ord("o"): ("open channel", A.ln_open),
-                ord("w"): ("withdraw", A.ln_withdraw)}
+                ord("w"): ("withdraw", A.ln_withdraw),
+                ord("l"): ("new password lock", A.new_pwlock, w), ord("x"): ("new multisig", A.new_multisig, w)}
         if k in keys:
             self._start(keys[k][0], *keys[k][1:])
             return True
@@ -864,7 +963,14 @@ class Dashboard:
             if ch:
                 self._start("close channel", A.ln_close, ch)
             else:
-                self._say("select a channel in the Lightning view (5) first")
+                self._say(f"select a channel in the Lightning view ({VIEWS.index('Lightning') + 1}) first")
+            return True
+        if k == ord("f"):
+            view, item = self._current()
+            if view == "Locks" and item:
+                self._start("fund lock", A.fund_lock, item["name"])
+            else:
+                self._say(f"select a lock in the Locks view ({VIEWS.index('Locks') + 1}) first")
             return True
         if k in KEY_ENTER:
             self._menu(*self._context_menu())
@@ -960,12 +1066,13 @@ class Dashboard:
 
     FOOTERS = {
         "Wallets": "n new wallet  a address  s send  p PSBT",
+        "Locks": "l password lock  x multisig  f fund  Enter spend",
         "P2MR outputs": "s send  p PSBT  a address",
         "Classical outputs": "Enter sweep into P2MR",
         "Lightning": "o open  c close  w withdraw node wallet",
         "Addresses": "a new address  n new wallet",
         "PSBTs": "p create  i import  Enter sign/broadcast",
-        "Overview": "n wallet  a address  s send  p PSBT  o channel",
+        "Overview": "n wallet  a address  s send  p PSBT  l/x lock  o channel",
     }
 
     def _draw(self, scr):
@@ -1050,6 +1157,8 @@ class Dashboard:
                     label = dict(f.choices).get(v, v)
                     shown = f"◀ {label} ▶" if i == m.idx else f"  {label}"
                 else:
+                    if f.kind == "secret":
+                        v = "•" * len(v)
                     shown = (v[-(vw - 2):] if len(v) > vw - 2 else v) + ("█" if i == m.idx else "")
                 attr = curses.A_REVERSE if i == m.idx else 0
                 body.append((f"{f.label:>{lw}}  {shown}", attr))
@@ -1069,7 +1178,8 @@ class Dashboard:
         if not rows:
             msg = {"Classical outputs": "no classical outputs: every coin is in a P2MR output",
                    "Lightning": "no channels: o opens one (funded from a P2MR wallet)",
-                   "PSBTs": "no PSBTs yet: p creates one from a P2MR wallet, i imports one"}.get(view, "(none)")
+                   "PSBTs": "no PSBTs yet: p creates one from a P2MR wallet, i imports one",
+                   "Locks": "no locks yet: l makes a password-locked output, x a multisig one"}.get(view, "(none)")
             self._put(scr, 5, 3, msg, self.style["good"] if view == "Classical outputs" else self.style["dim"])
             return
         sel = min(self.sel[view], len(rows) - 1)
@@ -1103,6 +1213,8 @@ class Dashboard:
             return self.style["good"] if item["state"] == "NORMAL" else self.style["dim"]
         if view == "Wallets":
             return self.style["warn"] if (item["counters_left"] or 0) <= 10 else self.style["good"]
+        if view == "Locks":
+            return self.style["good"] if item["confirmed"] else self.style["warn"] if item["unconfirmed"] else self.style["dim"]
         if view == "PSBTs":
             return {"broadcast": self.style["dim"], "ready to broadcast": self.style["good"]}.get(item["status"], 0)
         return 0
