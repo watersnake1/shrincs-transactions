@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shrincs-wallet"
+dynamic = ["version"]
+description = "A post-quantum SHRINCSnet wallet: P2MR outputs signed with SHRINCS, password and multisig locks, PSBTs and Lightning (test coins only)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = ["cryptography>=41"]
+
+[project.scripts]
+shrincs-wallet = "shrincstx.app:main"
+stx = "shrincstx.cli:main"
+
+[tool.setuptools]
+packages = ["shrincstx", "shrincstx.locks"]
+
+[tool.setuptools.dynamic]
+version = { attr = "shrincstx.__version__" }
+
+[tool.setuptools.package-data]
+shrincstx = ["data/*", "vendor/**/*"]

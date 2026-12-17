@@ -27,6 +27,7 @@ from test_framework.messages import tx_from_hex
 from test_framework.script import OP_CHECKSIG, OP_RETURN, CScript
 
 from . import p2mr, report
+from .chain import outpoints
 from .esplora import EsploraError
 from .keystore import CounterMoved, KIND_HYBRID, STATELESS_SIG_SIZE, HYBRID_CLASSICAL_SIG_SIZE, max_counter, \
     stateful_sig_size
@@ -62,15 +63,37 @@ def init(ctx, *, hybrid=False, recovery_blocks=common.DEFAULT_RECOVERY_BLOCKS):
     return _create(ctx, name, f"{name}-main", f"{name}-backup", kind, recovery_blocks, generation=1), True
 
 
-def _create(ctx, lock_name, main_id, backup_id, kind, recovery_blocks, generation):
-    ks = ctx.keystore
-    main_pk = common.ensure_key(ks, main_id, kind)
-    backup_pk = common.ensure_key(ks, backup_id, kind)
-    leaves = [
+def wallet_leaves(main_pk, backup_pk, recovery_blocks):
+    """The two leaves of a P2MR wallet (also used to find a restored wallet's addresses)."""
+    return [
         ("A", CScript([main_pk, OP_CHECKSIG]), "wallet key"),
         ("B", common.recovery_leaf(recovery_blocks, [backup_pk, OP_CHECKSIG]),
          f"backup key after {recovery_blocks} blocks"),
     ]
+
+
+def address_leaf(nonce, index):
+    return ("C", CScript([OP_RETURN, nonce]), f"address #{index} nonce (never spent)")
+
+
+def address_nonce_from_seed(seed, index):
+    return hashlib.sha256(b"shrincstx/p2mr-wallet-address" + seed + index.to_bytes(4, "big")).digest()[:16]
+
+
+def _derived(ctx, lock_name, role, generation):
+    """The default wallet's keys derive from the recovery phrase (seed.wallet_path); others are random."""
+    from . import seed
+    base = ctx.cfg.p2mr_wallet
+    if lock_name not in (base, f"{base}.next") or not ctx.keystore.has_master():
+        return None
+    return seed.wallet_path(generation, role)
+
+
+def _create(ctx, lock_name, main_id, backup_id, kind, recovery_blocks, generation):
+    ks = ctx.keystore
+    main_pk = common.ensure_key(ks, main_id, kind, path=_derived(ctx, lock_name, "main", generation))
+    backup_pk = common.ensure_key(ks, backup_id, kind, path=_derived(ctx, lock_name, "backup", generation))
+    leaves = wallet_leaves(main_pk, backup_pk, recovery_blocks)
     return Lock.create(ctx.cfg, lock_name, LOCK_TYPE, leaves,
                        keys={"main": common.key_record(ks, main_id), "backup": common.key_record(ks, backup_id)},
                        params={"generation": generation}, recovery_blocks=recovery_blocks)
@@ -124,8 +147,7 @@ def create_wallet(ctx, name, *, hybrid=False, recovery_blocks=common.DEFAULT_REC
 
 
 def _address_nonce(ks, key_id, index):
-    seed = bytes.fromhex(ks.entry(key_id)["seed"])
-    return hashlib.sha256(b"shrincstx/p2mr-wallet-address" + seed + index.to_bytes(4, "big")).digest()[:16]
+    return address_nonce_from_seed(bytes.fromhex(ks.secret_field(key_id, "seed")), index)
 
 
 def addresses(ctx, lock, locks=None):
@@ -145,8 +167,7 @@ def new_address(ctx, lock=None, label=""):
     index = max([lk.data["params"]["index"] for lk in addresses(ctx, lock)[1:]], default=0) + 1
     rb = lock.data["recovery_blocks"]
     leaves = [(n, bytes.fromhex(lock.data["leaves"][n]["script"]), lock.data["leaves"][n]["role"]) for n in ("A", "B")]
-    leaves.append(("C", CScript([OP_RETURN, _address_nonce(ks, lock.key_id("main"), index)]),
-                   f"address #{index} nonce (never spent)"))
+    leaves.append(address_leaf(_address_nonce(ks, lock.key_id("main"), index), index))
     addr = Lock.create(ctx.cfg, f"{lock.name}.addr{index}", ADDR_TYPE, leaves,
                        keys=dict(lock.data["keys"]), recovery_blocks=rb,
                        params={"wallet": lock.name, "index": index, "label": label,
@@ -199,11 +220,7 @@ def utxos(ctx, lock=None):
     for lk in (addresses(ctx, lock) if lock.type == LOCK_TYPE else [lock]):
         for f in [f for f in lk.data["fundings"] if f["vout"] is None]:
             record_incoming(ctx, f["txid"], f["source"].replace(" (pending)", ""), lk)
-        candidates = []
-        try:
-            candidates += [(u["txid"], u["vout"]) for u in ctx.esplora.utxos(lk.address)]
-        except EsploraError:
-            pass
+        candidates = outpoints(ctx, lk.address, lk.spk)
         candidates += [(f["txid"], f["vout"]) for f in lk.data["fundings"] if f["vout"] is not None]
         for txid, vout in dict.fromkeys(candidates):
             out = ctx.node.gettxout(txid, vout)
@@ -355,6 +372,8 @@ def balance(ctx):
         "warnings": [],
     }
     try:
+        if getattr(ctx.cfg, "app", False):
+            raise NodeError("the app has no bitcoind wallet")
         b = ctx.node.wallet_call("getbalances")["mine"]
         classical = b["trusted"] + b["untrusted_pending"]
         res["bitcoind_wallet"] = f"{ctx.cfg.wallet}: {classical:.8f} BTC (classical outputs)"
@@ -449,10 +468,13 @@ def rotate(ctx, *, hybrid=None, new_backup=False, recovery_blocks=None, fee_rate
     old = common.wallet_lock(ctx)
     ks = ctx.keystore
     gen = old.data["params"].get("generation", 1)
+    # After a restore, skip generations the wallet's earlier life may have used (see restore.py).
+    new_gen = max(gen + 1, old.data["params"].get("next_generation", 0))
     next_name = f"{name}.next"
 
     if Lock.exists(ctx.cfg, next_name):
         new = Lock.load(ctx.cfg, next_name)
+        new_gen = new.data["params"].get("generation", new_gen)
         if new.address == old.address:  # crashed after the switch, before removing the .next file
             os.remove(new.path)
             return {"title": "rotation already complete", "wallet": old.address,
@@ -461,15 +483,15 @@ def rotate(ctx, *, hybrid=None, new_backup=False, recovery_blocks=None, fee_rate
     else:
         old_main = old.key_id("main")
         kind = (KIND_HYBRID if hybrid else "shrincs") if hybrid is not None else ks.kind(old_main)
-        backup_id = f"{name}-backup-g{gen + 1}" if new_backup else old.key_id("backup")
-        new = _create(ctx, next_name, f"{name}-main-g{gen + 1}", backup_id, kind,
-                      recovery_blocks or old.data["recovery_blocks"], generation=gen + 1)
+        backup_id = f"{name}-backup-g{new_gen}" if new_backup else old.key_id("backup")
+        new = _create(ctx, next_name, f"{name}-main-g{new_gen}", backup_id, kind,
+                      recovery_blocks or old.data["recovery_blocks"], generation=new_gen)
         resumed = False
 
     left = counters_left(ks, old.key_id("main"))
-    coins, moves = _move_all(ctx, old, new, fee_rate, f"wallet rotation: generation {gen} -> {gen + 1}")
+    coins, moves = _move_all(ctx, old, new, fee_rate, f"wallet rotation: generation {gen} -> {new_gen}")
     res = {
-        "title": f"{'checked (dry run)' if ctx.dry_run else 'rotated'} the P2MR wallet: generation {gen} -> {gen + 1}",
+        "title": f"{'checked (dry run)' if ctx.dry_run else 'rotated'} the P2MR wallet: generation {gen} -> {new_gen}",
         "old_wallet": f"{old.address} (key {old.key_id('main')}, {left} stateful signature(s) left before moving)",
         "new_wallet": new.address,
         "new_keys": {"main": f"{new.key_id('main')} ({common.describe_key(ks.pubkey(new.key_id('main')))}), "

@@ -32,6 +32,11 @@ from .locks.common import LockError
 from .node import NodeError
 
 VIEWS = ["Overview", "Wallets", "Locks", "P2MR outputs", "Classical outputs", "Lightning", "Addresses", "PSBTs"]
+
+
+def views_for(cfg):
+    """The installed app has no bitcoind wallet, so no classical outputs to show."""
+    return [v for v in VIEWS if v != "Classical outputs"] if getattr(cfg, "app", False) else list(VIEWS)
 LN_LIVE_STATES = ("OPENING", "AWAITING_FUNDING", "NORMAL", "SPLICING", "SHUTDOWN", "CLOSING")
 
 
@@ -110,6 +115,7 @@ class Collector:
         coins += self._channel_outputs(lightning, coins, height, errors)
         snap["p2mr"] = sorted(coins, key=lambda c: (c["group"] != "wallet", c["name"], -c["sats"]))
 
+        snap["app"] = bool(getattr(cfg, "app", False))
         snap["classical"] = self._classical(errors)
         snap["addresses"] = self._addresses(locks, wallet, lightning, coins, errors)
         snap["wallets"] = self._wallets(locks, coins, errors)
@@ -256,6 +262,8 @@ class Collector:
         return out
 
     def _classical(self, errors):
+        if getattr(self.ctx.cfg, "app", False):
+            return []
         rows = self._try(errors, "bitcoind wallet", lambda: self.ctx.node.wallet_call("listunspent", 0), []) or []
         out = []
         for u in rows:
@@ -371,6 +379,8 @@ class Collector:
         for c in coins:
             if c["kind"] == "LN channel":
                 add(f"LN channel: {c['name']}", c["address"], c["outpoint"])
+        if getattr(self.ctx.cfg, "app", False):
+            return rows
         recv = self._try(errors, "bitcoind wallet",
                          lambda: self.ctx.node.wallet_call("listreceivedbyaddress", 0, True), []) or []
         unspent = {}
@@ -430,7 +440,13 @@ class Collector:
                    "unconfirmed": sum(c["sats"] for c in mine if c["conf"] == 0),
                    "coins": len(mine), "recovery": recovery, "recovery_open": recovery == "open",
                    "stored_password": bool(p.get("password_secret")), "request": None, "lock_file": lk.path}
-            details = [f"{c['outpoint']}  {c['sats']:,} sats  {c['conf']} conf" for c in mine] or ["no coins: f funds it"]
+            pending = p.get("pending_psbt") if not lk.data["fundings"] else None
+            details = [f"{c['outpoint']}  {c['sats']:,} sats  {c['conf']} conf" for c in mine] or (
+                [f"funded by a PSBT not broadcast yet: {os.path.basename(pending)} (PSBTs view)"] if pending
+                else ["no coins: f funds it"])
+            rec = lk.data["keys"].get("recovery")
+            if rec:
+                details.append("leaf B: " + ("an outside key" if rec.get("external") else f"recovery key {rec['id']}"))
             if lk.type == "multisig":
                 row["request"] = self._request(lk, mine)
                 if row["request"]:
@@ -607,7 +623,8 @@ def overview_lines(snap):
     row("Lightning, local side of open channels", b["lightning_local"])
     L.append(("  " + "-" * 54, "dim"))
     row("quantum-safe total", b["quantum_safe"], "good")
-    row("classical outputs (bitcoind wallet)", b["classical"], "bad" if b["classical"] else None)
+    if not snap.get("app"):
+        row("classical outputs (bitcoind wallet)", b["classical"], "bad" if b["classical"] else None)
     row("total", b["total"], "head")
     L.append(("", None))
     if w:
@@ -636,7 +653,8 @@ def overview_lines(snap):
     ln = snap["lightning"]
     L.append(("Lightning (pqln)", "head"))
     if not ln["nodes"]:
-        L.append(("  no pqln nodes: ./pqln start alice --proposal hashcover", "dim"))
+        L.append(("  Lightning is off: m menu > Start the Lightning node" if snap.get("app")
+                  else "  no pqln nodes: ./pqln start alice --proposal hashcover", "dim"))
     for n in ln["nodes"]:
         state = "running" if n["running"] else "stopped"
         L.append((f"  {n['name']:<8} {state:<8} {n.get('proposal', '?'):<12} "
@@ -656,10 +674,10 @@ def overview_lines(snap):
     return L
 
 
-def render_text(snap):
+def render_text(snap, views=VIEWS):
     out = [f"SHRINCSnet dashboard  (snapshot {snap['taken']})", ""]
     out += [t for t, _ in overview_lines(snap)]
-    for view in VIEWS[1:]:
+    for view in views[1:]:
         cols, rows, _, _ = table(snap, view)
         out += ["", f"== {view} ({len(rows)})"]
         out.append("  " + "  ".join(f"{t:{a}{w}}" for t, w, a in cols).rstrip())
@@ -788,24 +806,11 @@ class FormModal(Modal):
 # ---------------------------------------------------------------------------
 # curses UI
 # ---------------------------------------------------------------------------
-class Dashboard:
-    def __init__(self, ctx, interval=60):
-        self.ctx = ctx
-        self.collector = Collector(ctx)
-        self.actions = actions_mod.Actions(ctx, self)
-        self.interval = interval
-        self.snap = None
-        self.busy = False
-        self.error = None
-        self.view = 0
-        self.sel = {v: 0 for v in VIEWS}
-        self.top = {v: 0 for v in VIEWS}
-        self.modal = None
-        self.task = None       # name of the running action
-        self.task_text = ""
-        self.flash = ("", 0.0)
-        self._lock = threading.Lock()
-        self._wake = threading.Event()
+class ModalUI:
+    """Modal dialogs drawn with curses for a worker thread that waits on them: the io interface of
+    actions.Actions (form, confirm, show, choose, progress). Used by the dashboard and the setup wizard."""
+    modal = None
+    task_text = ""
 
     # -- the io interface of actions.Actions (called from the worker thread) --
     def _wait(self, modal):
@@ -822,8 +827,131 @@ class Dashboard:
     def show(self, title, lines, style=None):
         self._wait(TextModal(title, lines, style=style))
 
+    def choose(self, title, options):
+        """A menu: options [(label, value)]; the chosen value, or None (Esc)."""
+        return self._wait(MenuModal(title, options))
+
     def progress(self, text):
         self.task_text = text
+
+    def _colors(self):
+        self.style = {None: curses.A_NORMAL, "dim": curses.A_DIM, "head": curses.A_BOLD}
+        if curses.has_colors():
+            curses.start_color()
+            curses.use_default_colors()
+            for i, c in enumerate([curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN], 1):
+                curses.init_pair(i, c, -1)
+            self.style.update(good=curses.color_pair(1), warn=curses.color_pair(2), bad=curses.color_pair(3) | curses.A_BOLD,
+                              head=curses.color_pair(4) | curses.A_BOLD)
+        else:
+            self.style.update(good=curses.A_NORMAL, warn=curses.A_BOLD, bad=curses.A_BOLD)
+
+    @staticmethod
+    def _put(win, y, x, text, attr=0):
+        h, w = win.getmaxyx()
+        if 0 <= y < h and x < w:
+            try:
+                win.addnstr(y, x, text, max(0, w - x - 1), attr)
+            except curses.error:
+                pass
+
+    # -- modal drawing --
+    def _box(self, scr, h, w, title, body, footer, width=None, attr_title=None):
+        bw = max(20, min(width or (w - 4), w - 2))
+        bh = min(h - 2, len(body) + 4)
+        y0, x0 = max(1, (h - bh) // 2), max(0, (w - bw) // 2)
+        for y in range(bh):
+            self._put(scr, y0 + y, x0, " " * bw, 0)
+        self._put(scr, y0, x0, "┌" + "─" * (bw - 2) + "┐", 0)
+        self._put(scr, y0, x0 + 2, f" {title} "[: bw - 4], attr_title or self.style["head"])
+        for y in range(1, bh - 1):
+            self._put(scr, y0 + y, x0, "│", 0)
+            self._put(scr, y0 + y, x0 + bw - 1, "│", 0)
+        self._put(scr, y0 + bh - 1, x0, "└" + "─" * (bw - 2) + "┘", 0)
+        self._put(scr, y0 + bh - 1, x0 + 2, footer[: bw - 4], curses.A_REVERSE)
+        for i, (text, attr) in enumerate(body[: bh - 4]):
+            self._put(scr, y0 + 2 + i, x0 + 2, str(text)[: bw - 4], attr)
+        return y0, x0, bw, bh
+
+    def _draw_modal(self, scr, m, h, w):
+        if isinstance(m, TextModal):
+            page = max(1, h - 10)
+            body = [(t, 0) for t in m.lines[m.top: m.top + page]]
+            if len(m.lines) > page:
+                body.append((f"  … lines {m.top + 1}-{min(m.top + page, len(m.lines))} of {len(m.lines)}",
+                             self.style["dim"]))
+            width = max(len(t) for t in m.lines[:200]) + 6
+            st = self.style.get(m.style) if m.style else None
+            self._box(scr, h, w, m.title, body, m.footer(), width=max(60, width), attr_title=st)
+        elif isinstance(m, MenuModal):
+            body = [(f" {label} ", curses.A_REVERSE if i == m.sel else 0) for i, (label, _) in enumerate(m.options)]
+            self._box(scr, h, w, m.title, body, m.footer(), width=max(50, max(len(o[0]) for o in m.options) + 8))
+        elif isinstance(m, FormModal):
+            lw = max(len(f.label) for f in m.fields) + 2
+            bw = min(w - 2, 110)
+            vw = max(10, bw - lw - 8)
+            body = [(t, self.style["dim"]) for t in m.intro]
+            if m.intro:
+                body.append(("", 0))
+            for i, f in enumerate(m.fields):
+                v = m.values[f.key]
+                if f.kind == "choice":
+                    label = dict(f.choices).get(v, v)
+                    shown = f"◀ {label} ▶" if i == m.idx else f"  {label}"
+                else:
+                    if f.kind == "secret":
+                        v = "•" * len(v)
+                    shown = (v[-(vw - 2):] if len(v) > vw - 2 else v) + ("█" if i == m.idx else "")
+                attr = curses.A_REVERSE if i == m.idx else 0
+                body.append((f"{f.label:>{lw}}  {shown}", attr))
+            body.append(("", 0))
+            cur = m.fields[m.idx]
+            body.append((cur.hint or ("←/→ or space changes the choice" if cur.kind == "choice" else ""),
+                         self.style["dim"]))
+            if m.error:
+                body.append((f"! {m.error}", self.style["bad"]))
+            self._box(scr, h, w, m.title, body, m.footer(), width=bw)
+
+
+class Dashboard(ModalUI):
+    def __init__(self, ctx, interval=60):
+        self.ctx = ctx
+        self.views = views_for(ctx.cfg)
+        if ctx.keystore.exists() and ctx.keystore.encrypted:
+            from .keystore import Keystore
+            Keystore.password_hook = self._ask_password
+            mins = ctx.cfg.setting("SHRINCSNET_LOCK_MINUTES", "15")
+            Keystore.idle_seconds = int(mins) * 60 if str(mins).isdigit() and int(mins) > 0 else None
+        self.collector = Collector(ctx)
+        self.actions = actions_mod.Actions(ctx, self)
+        self.interval = interval
+        self.snap = None
+        self.busy = False
+        self.error = None
+        self.view = 0
+        self.sel = {v: 0 for v in self.views}
+        self.top = {v: 0 for v in self.views}
+        self.modal = None
+        self.task = None       # name of the running action
+        self.task_text = ""
+        self.flash = ("", 0.0)
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+
+    def _ask_password(self):
+        """The keystore's password_hook: a form, but only from an action's worker thread (the drawing
+        thread must never wait for a form it draws itself; the refresher never needs secrets)."""
+        if not self.task or threading.current_thread() is threading.main_thread():
+            return None
+        from .actions import Field
+        tries = getattr(self, "_pw_tries", 0)
+        got = self.form("Unlock the keystore", [Field("password", "Password", kind="secret")],
+                        error="wrong password" if tries else None, intro=[f"{self.task} needs your keys."])
+        if got is None:
+            self._pw_tries = 0
+            return None
+        self._pw_tries = 0 if self.ctx.keystore.check_password(got["password"]) else tries + 1
+        return got["password"]
 
     # -- running actions --
     def _start(self, label, fn, *args):
@@ -853,7 +981,7 @@ class Dashboard:
     def _current(self):
         with self._lock:
             snap = self.snap
-        view = VIEWS[self.view]
+        view = self.views[self.view]
         if snap is None or view == "Overview":
             return view, None
         _, rows, _, items = table(snap, view)
@@ -885,11 +1013,27 @@ class Dashboard:
                 ("l  New password-locked output", ("new password lock", A.new_pwlock, w)),
                 ("x  New multisig output", ("new multisig", A.new_multisig, w)),
                 ("o  Open a Lightning channel", ("open channel", A.ln_open)),
-                ("w  Move a node's wallet coins to a P2MR wallet", ("withdraw", A.ln_withdraw)),
-                ("   Sweep classical coins into a P2MR wallet", ("sweep", A.sweep_classical))]
+                ("w  Move a node's wallet coins to a P2MR wallet", ("withdraw", A.ln_withdraw))]
+        if not getattr(self.ctx.cfg, "app", False):
+            opts.append(("   Sweep classical coins into a P2MR wallet", ("sweep", A.sweep_classical)))
         ch = self._channel()
         if ch:
             opts.insert(8, ("c  Close the selected channel", ("close channel", A.ln_close, ch)))
+        ks = self.ctx.keystore
+        if ks.exists() and ks.encrypted:
+            opts += [("u  Unlock the keystore" if ks.is_locked else "L  Lock the keystore now",
+                      ("unlock", A.unlock) if ks.is_locked else ("lock", A.lock_keystore)),
+                     ("   Change the keystore password", ("change password", A.change_password))]
+        if ks.exists() and ks.has_master():
+            opts.append(("   Show the recovery phrase", ("recovery phrase", A.show_words)))
+        opts.insert(0, ("   Claim test coins from the faucet", ("faucet", A.faucet_claim, w)))
+        if getattr(self.ctx.cfg, "app", False):
+            ln_on = bool(pqln_mod._pid(pqln_mod.APP_NODE))
+            opts += [("   Stop the Lightning node" if ln_on else "   Start the Lightning node",
+                      ("lightning", A.ln_stop_app if ln_on else A.ln_start_app)),
+                     ("   Export an encrypted backup (locks, channels)", ("export backup", A.export_backup)),
+                     ("   Node status", ("node status", A.node_status)),
+                     ("   Stop the node", ("stop node", A.node_stop))]
         return opts
 
     def _context_menu(self):
@@ -954,7 +1098,8 @@ class Dashboard:
                 ord("s"): ("send", A.send, w), ord("p"): ("create PSBT", A.psbt_create, w),
                 ord("i"): ("import PSBT", A.psbt_import), ord("o"): ("open channel", A.ln_open),
                 ord("w"): ("withdraw", A.ln_withdraw),
-                ord("l"): ("new password lock", A.new_pwlock, w), ord("x"): ("new multisig", A.new_multisig, w)}
+                ord("l"): ("new password lock", A.new_pwlock, w), ord("x"): ("new multisig", A.new_multisig, w),
+                ord("u"): ("unlock", A.unlock), ord("L"): ("lock", A.lock_keystore)}
         if k in keys:
             self._start(keys[k][0], *keys[k][1:])
             return True
@@ -963,14 +1108,14 @@ class Dashboard:
             if ch:
                 self._start("close channel", A.ln_close, ch)
             else:
-                self._say(f"select a channel in the Lightning view ({VIEWS.index('Lightning') + 1}) first")
+                self._say(f"select a channel in the Lightning view ({self.views.index('Lightning') + 1}) first")
             return True
         if k == ord("f"):
             view, item = self._current()
             if view == "Locks" and item:
                 self._start("fund lock", A.fund_lock, item["name"])
             else:
-                self._say(f"select a lock in the Locks view ({VIEWS.index('Locks') + 1}) first")
+                self._say(f"select a lock in the Locks view ({self.views.index('Locks') + 1}) first")
             return True
         if k in KEY_ENTER:
             self._menu(*self._context_menu())
@@ -999,27 +1144,6 @@ class Dashboard:
         threading.Thread(target=self._refresher, daemon=True).start()
         curses.wrapper(self._main)
 
-    def _colors(self):
-        self.style = {None: curses.A_NORMAL, "dim": curses.A_DIM, "head": curses.A_BOLD}
-        if curses.has_colors():
-            curses.start_color()
-            curses.use_default_colors()
-            for i, c in enumerate([curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN], 1):
-                curses.init_pair(i, c, -1)
-            self.style.update(good=curses.color_pair(1), warn=curses.color_pair(2), bad=curses.color_pair(3) | curses.A_BOLD,
-                              head=curses.color_pair(4) | curses.A_BOLD)
-        else:
-            self.style.update(good=curses.A_NORMAL, warn=curses.A_BOLD, bad=curses.A_BOLD)
-
-    @staticmethod
-    def _put(win, y, x, text, attr=0):
-        h, w = win.getmaxyx()
-        if 0 <= y < h and x < w:
-            try:
-                win.addnstr(y, x, text, max(0, w - x - 1), attr)
-            except curses.error:
-                pass
-
     def _main(self, scr):
         curses.curs_set(0)
         self._colors()
@@ -1046,19 +1170,19 @@ class Dashboard:
             if k in (ord("r"), ord("R")):
                 self._wake.set()
             elif k in (9, curses.KEY_RIGHT):
-                self.view = (self.view + 1) % len(VIEWS)
+                self.view = (self.view + 1) % len(self.views)
             elif k in (curses.KEY_BTAB, curses.KEY_LEFT):
-                self.view = (self.view - 1) % len(VIEWS)
-            elif ord("1") <= k <= ord(str(len(VIEWS))):
+                self.view = (self.view - 1) % len(self.views)
+            elif ord("1") <= k <= ord(str(len(self.views))):
                 self.view = k - ord("1")
             elif k in (curses.KEY_DOWN, ord("j")):
-                self.sel[VIEWS[self.view]] += 1
+                self.sel[self.views[self.view]] += 1
             elif k in (curses.KEY_UP, ord("k")):
-                self.sel[VIEWS[self.view]] = max(0, self.sel[VIEWS[self.view]] - 1)
+                self.sel[self.views[self.view]] = max(0, self.sel[self.views[self.view]] - 1)
             elif k == curses.KEY_NPAGE:
-                self.sel[VIEWS[self.view]] += 10
+                self.sel[self.views[self.view]] += 10
             elif k == curses.KEY_PPAGE:
-                self.sel[VIEWS[self.view]] = max(0, self.sel[VIEWS[self.view]] - 10)
+                self.sel[self.views[self.view]] = max(0, self.sel[self.views[self.view]] - 10)
             elif self.task:
                 self._say(f"busy: {self.task}")
             else:
@@ -1082,15 +1206,18 @@ class Dashboard:
             snap = self.snap
         ch = snap["chain"] if snap else {}
         status = "refreshing…" if self.busy else (f"updated {snap['taken']}" if snap else "")
+        ks = self.ctx.keystore
+        lock = ("  keystore locked (u)" if ks.is_locked else "  unlocked (L locks)") if ks.exists() and ks.encrypted else ""
+        sync = (f"  syncing {ch.get('height', 0)}/{ch.get('headers', 0)}" if ch.get("syncing") else "")
         title = (f" SHRINCSnet  height {ch.get('height', '?')}  peers {ch.get('peers', '?')}  "
-                 f"{ch.get('version') or ''}  {status} ")
+                 f"{ch.get('version') or ''}{sync}{lock}  {status} ")
         self._put(scr, 0, 0, title.ljust(w), curses.A_REVERSE)
         x = 1
-        for i, v in enumerate(VIEWS):
+        for i, v in enumerate(self.views):
             label = f" {i + 1} {v} "
             self._put(scr, 1, x, label, curses.A_REVERSE | curses.A_BOLD if i == self.view else curses.A_NORMAL)
             x += len(label) + 1
-        view = VIEWS[self.view]
+        view = self.views[self.view]
         keys = f" {self.FOOTERS.get(view, '')}  │  Enter actions  m menu  Tab view  r refresh  q quit "
         self._put(scr, h - 1, 0, keys.ljust(w), curses.A_REVERSE)
         text, at = self.flash
@@ -1112,63 +1239,6 @@ class Dashboard:
             self._box(scr, h, w, f"{self.task} {spin}", [(self.task_text or "working…", 0)],
                       " please wait ", width=min(w - 4, max(50, len(self.task_text) + 6)))
         scr.refresh()
-
-    # -- modal drawing --
-    def _box(self, scr, h, w, title, body, footer, width=None, attr_title=None):
-        bw = max(20, min(width or (w - 4), w - 2))
-        bh = min(h - 2, len(body) + 4)
-        y0, x0 = max(1, (h - bh) // 2), max(0, (w - bw) // 2)
-        for y in range(bh):
-            self._put(scr, y0 + y, x0, " " * bw, 0)
-        self._put(scr, y0, x0, "┌" + "─" * (bw - 2) + "┐", 0)
-        self._put(scr, y0, x0 + 2, f" {title} "[: bw - 4], attr_title or self.style["head"])
-        for y in range(1, bh - 1):
-            self._put(scr, y0 + y, x0, "│", 0)
-            self._put(scr, y0 + y, x0 + bw - 1, "│", 0)
-        self._put(scr, y0 + bh - 1, x0, "└" + "─" * (bw - 2) + "┘", 0)
-        self._put(scr, y0 + bh - 1, x0 + 2, footer[: bw - 4], curses.A_REVERSE)
-        for i, (text, attr) in enumerate(body[: bh - 4]):
-            self._put(scr, y0 + 2 + i, x0 + 2, str(text)[: bw - 4], attr)
-        return y0, x0, bw, bh
-
-    def _draw_modal(self, scr, m, h, w):
-        if isinstance(m, TextModal):
-            page = max(1, h - 10)
-            body = [(t, 0) for t in m.lines[m.top: m.top + page]]
-            if len(m.lines) > page:
-                body.append((f"  … lines {m.top + 1}-{min(m.top + page, len(m.lines))} of {len(m.lines)}",
-                             self.style["dim"]))
-            width = max(len(t) for t in m.lines[:200]) + 6
-            st = self.style.get(m.style) if m.style else None
-            self._box(scr, h, w, m.title, body, m.footer(), width=max(60, width), attr_title=st)
-        elif isinstance(m, MenuModal):
-            body = [(f" {label} ", curses.A_REVERSE if i == m.sel else 0) for i, (label, _) in enumerate(m.options)]
-            self._box(scr, h, w, m.title, body, m.footer(), width=max(50, max(len(o[0]) for o in m.options) + 8))
-        elif isinstance(m, FormModal):
-            lw = max(len(f.label) for f in m.fields) + 2
-            bw = min(w - 2, 110)
-            vw = max(10, bw - lw - 8)
-            body = [(t, self.style["dim"]) for t in m.intro]
-            if m.intro:
-                body.append(("", 0))
-            for i, f in enumerate(m.fields):
-                v = m.values[f.key]
-                if f.kind == "choice":
-                    label = dict(f.choices).get(v, v)
-                    shown = f"◀ {label} ▶" if i == m.idx else f"  {label}"
-                else:
-                    if f.kind == "secret":
-                        v = "•" * len(v)
-                    shown = (v[-(vw - 2):] if len(v) > vw - 2 else v) + ("█" if i == m.idx else "")
-                attr = curses.A_REVERSE if i == m.idx else 0
-                body.append((f"{f.label:>{lw}}  {shown}", attr))
-            body.append(("", 0))
-            cur = m.fields[m.idx]
-            body.append((cur.hint or ("←/→ or space changes the choice" if cur.kind == "choice" else ""),
-                         self.style["dim"]))
-            if m.error:
-                body.append((f"! {m.error}", self.style["bad"]))
-            self._box(scr, h, w, m.title, body, m.footer(), width=bw)
 
     def _draw_table(self, scr, snap, view, h, w):
         cols, rows, det, items = table(snap, view)
@@ -1225,7 +1295,7 @@ def run(ctx, once=False, interval=60):
         snap = Collector(ctx).collect()
         if ctx.as_json:
             return {k: v for k, v in snap.items()}  # cli prints it as JSON
-        print(render_text(snap))
+        print(render_text(snap, views_for(ctx.cfg)))
         return None
     Dashboard(ctx, interval).run()
     return None

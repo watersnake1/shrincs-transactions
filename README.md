@@ -18,9 +18,72 @@ The three transaction types are ported from the `pytools/` folder of
 | `multisig` | `pqsb_multisig.py` | A holder plus k of n co-signers, with a prepare → cosign → finalize flow and co-signer policies. Optionally hybrid keys (§10). |
 
 > Test coins only. The SHRINCSnet consensus code is unreviewed and its rules may change.
-> Keys are stored as plaintext JSON. Do not use any of this with real bitcoin.
+> In a repository checkout keys are plaintext JSON unless you run `stx keystore encrypt`; the installed
+> app always encrypts them. Do not use any of this with real bitcoin.
 
 ---
+
+## 0. The installable wallet: `shrincs-wallet`
+
+The same code ships as a wallet anyone can install. It is one program whose entry point is the curses
+UI:
+
+```sh
+scripts/build_release.sh x86_64 --deb     # or aarch64, or all
+# dist/shrincs-wallet-<version>-linux-x86_64.tar.gz   (./install.sh, no root)
+# dist/shrincs-wallet_<version>_amd64.deb
+# dist/SHA256SUMS
+```
+
+[docs/USER_GUIDE.md](docs/USER_GUIDE.md) is the guide for people who install it. What the app adds to
+the repository tools:
+
+| | Repository checkout (`./stx`) | Installed app (`shrincs-wallet`) |
+|---|---|---|
+| Files | `keys/`, `locks/`, `ln/`, `psbts/` in the repository | `~/.local/share/shrincs-wallet/` (`SHRINCSNET_HOME`) |
+| Settings | `.env` | `config.env` in the app home, written by the app |
+| Node | yours, full, with `txindex` | its own bundled bitcoind, **pruned** (`prune=550`, no txindex), ports 38532/38533, started and kept running by the app |
+| bitcoind wallet | a classical bridge wallet | none: coins go straight to P2MR |
+| Keystore | plaintext v1 (or encrypted with `stx keystore encrypt`) | **encrypted** v2: scrypt + AES-256-GCM, unlocked once per session, locks itself when idle |
+| Keys | random per key | default wallet keys derive from a **24-word phrase** (BIP39); others random |
+| Coins found by | explorer + node | the node alone (`scantxoutset`, cached per block) |
+| Lightning | `./pqln start NAME` | one node (`main`), started with the app; its seed lives in the keystore and reaches it over a pipe |
+| First run | `stx wallet init` | the setup wizard: create, restore from words, or restore from a backup file |
+
+How the app is put together:
+
+- `shrincstx/app.py`: the entry point.
+  - `shrincs-wallet` runs the wizard on first start, then unlocks, starts the node (and Lightning)
+    and opens the dashboard.
+  - `shrincs-wallet cli …` runs every `stx` command, and `shrincs-wallet ln …` runs every `./pqln`
+    command.
+  - The hidden `_pqln-node` runs py-pqln inside the frozen binary.
+- `shrincstx/config.py`: dev and app modes and the app home.
+- `shrincstx/keystore.py`: the version 2 encrypted keystore. Counters stay readable, so reserving
+  one before a signature is still a small fsynced write.
+- `shrincstx/seed.py`: the recovery phrase and key derivation.
+- `shrincstx/restore.py`: finds a phrase's wallet generations with `scantxoutset`. Generations it
+  finds come back as retired wallets whose keys sign statelessly. New coins go to a fresh
+  generation a few past the highest one seen, so no one-time counter can be used twice.
+- `shrincstx/backup.py`: the encrypted export of what the phrase cannot rebuild: locks, extra
+  wallets, PSBTs and channel state. An imported backup signs statelessly only.
+- `shrincstx/managed_node.py` and `shrincstx/chain.py`: the pruned node, and coin discovery
+  without the explorer.
+- `shrincstx/wizard.py`: the first-run flow.
+- The PSBT builder in `shrincstx/actions.py` (`p`): any number of outputs (payments, new addresses
+  of your wallets, new password locks, new multisig locks), each lock with a configurable recovery
+  leaf.
+- `packaging/` and `scripts/build_release.sh`:
+  - PyInstaller (one folder, not one file, so bitcoind is not unpacked on every start), built in
+    Docker `ubuntu:24.04` for the bundled bitcoind's glibc 2.38+;
+  - bitcoind downloaded and checked against the SHA256 pinned in `scripts/release.env`;
+  - smoke-tested, then packed as a tarball and a `.deb`.
+
+Recovery leaves, which are also on the command line:
+
+- `stx pwlock new … --recovery owner|key|external [--recovery-pubkey K]`
+- `stx multisig new … --recovery cosigners|holder|key|external [--recovery-pubkey K]`
+- `stx multisig recover NAME`, for a one-key leaf B.
 
 ## 1. Why this is much smaller than PQSB
 
@@ -763,7 +826,7 @@ To repeat all of this in one run, use `python3 tests/live_signet.py --broadcast`
 ## 12. Tests
 
 ```bash
-python3 -m unittest discover tests        # 124 tests, offline, ~185 s
+python3 -m unittest discover tests        # 141 tests, offline, ~5 min
 ```
 
 The tests use a fake node and explorer (`tests/fakes.py`), so they run with no node and no
@@ -794,6 +857,20 @@ network. They cover:
   passwords that differ, keeping spaces, refusing a wallet that cannot pay before any key is made,
   a wrong password, an early leaf B recovery, all-local multisig co-signing, and a request that
   waits for an outside co-signer's signature file.
+
+- **The installed app:**
+  - the encrypted keystore: secrets sealed and bound to their key, a swap detected, lock/unlock
+    and the password hook, password change, the idle timeout, plaintext converted with its counters
+    kept, and app mode refusing plaintext;
+  - the BIP39 vectors and key derivation;
+  - restore from words: coins found by `scantxoutset`, old generations stateless, a fresh
+    generation, then swept;
+  - the setup wizard: create, wrong words, password rules, quitting, restore from words, restore
+    from a backup file;
+  - the PSBT builder with payment, new-address, password-lock and multisig outputs, and every
+    recovery-leaf variant spending through leaf B with the right key.
+- **py-pqln** (in its own repository): `PQLN_NO_TXINDEX=1 ./pqln run tests/e2e_regtest.py --pq-wallet`
+  runs the full channel test on a node without txindex.
 
 The fakes cannot test consensus itself. That is covered by the live transactions in section 11,
 each accepted by the real node's `testmempoolaccept` first.
@@ -845,7 +922,16 @@ shrincstx/
   locks/pwlock.py, attest.py, multisig.py
   vendor/test_framework/    bitcoin-dev test framework subset (MIT), pinned at 52785a9
   pqln.py                   ./pqln: runs py-pqln against this node and framework; open/close/withdraw
+  app.py                    shrincs-wallet: the installed app's entry point (wizard, unlock, node, UI)
+  wizard.py                 first-run setup: create, restore from words, restore from a backup file
+  seed.py / restore.py      24-word phrase, key derivation, restore by scantxoutset
+  backup.py                 encrypted export/import of locks, keys, PSBTs and channel state
+  managed_node.py / chain.py  the app's pruned bitcoind; coin discovery from the node alone
+  data/bip39_english.txt    BIP39 wordlist (sha256 2f5eed53…dbda)
 scripts/vendor_test_framework.sh
+scripts/build_release.sh    installable releases (scripts/release.env pins bitcoind and the build tools)
+packaging/                  PyInstaller spec, Dockerfile, install.sh, uninstall.sh, README.txt
+docs/USER_GUIDE.md          for people who install the app
 external/py-pqln/           git submodule: ZeusLN/py-pqln, post-quantum Lightning prototype
 pqln                        wrapper for python3 -m shrincstx.pqln
 tests/

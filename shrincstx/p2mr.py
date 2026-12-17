@@ -41,6 +41,14 @@ def address_of(tree):
     return segwit_addr.encode_segwit_address(HRP, 2, tree.merkle_root)
 
 
+def address_of_spk(spk):
+    """tb1z address of a P2MR scriptPubKey (OP_2 <32 bytes>)."""
+    spk = bytes(spk)
+    if len(spk) != 34 or spk[:2] != b"\x52\x20":
+        raise ValueError("not a P2MR scriptPubKey")
+    return segwit_addr.encode_segwit_address(HRP, 2, spk[2:])
+
+
 def program_of_address(address):
     ver, prog = segwit_addr.decode_segwit_address(HRP, address)
     if ver != 2 or prog is None or len(prog) != 32:

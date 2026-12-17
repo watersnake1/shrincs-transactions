@@ -232,7 +232,11 @@ def keygen(ctx, key_id, ks=None, out=None, hybrid=False):
 
 
 def new(ctx, name, cosigner_args, threshold, holder_key=None, recovery_blocks=common.DEFAULT_RECOVERY_BLOCKS,
-        holder_hybrid=False):
+        holder_hybrid=False, recovery="cosigners", recovery_pubkey=None):
+    """recovery: who spends leaf B after recovery_blocks: "cosigners" (k-of-n, default), "holder" (the
+    holder alone), "key" (a separate new key) or "external" (recovery_pubkey, an outside key)."""
+    if recovery not in ("cosigners", "holder", "key", "external"):
+        raise LockError("recovery: cosigners, holder, key or external")
     parsed = [parse_pubkey(a) for a in cosigner_args]
     cos = [pk for _, pk in parsed]
     if not 1 <= len(cos) <= MAX_KEYS:
@@ -246,16 +250,28 @@ def new(ctx, name, cosigner_args, threshold, holder_key=None, recovery_blocks=co
     holder = common.ensure_key(ctx.keystore, holder_id, KIND_HYBRID if holder_hybrid else "shrincs")
     if holder in cos:
         raise LockError("the holder key is also a co-signer key: the holder would count twice")
+    if recovery == "cosigners":
+        b_script, rec_record = leaf_b(recovery_blocks, cos, threshold), None
+        b_role = f"recovery: {threshold}-of-{len(cos)} co-signers alone, {recovery_blocks} blocks after funding"
+    else:
+        rec_pk, rec_record = common.recovery_key(ctx.keystore, base, recovery, own_pk=holder, pubkey=recovery_pubkey)
+        if rec_pk in cos:
+            raise LockError("the recovery key is also a co-signer key")
+        b_script = common.recovery_leaf(recovery_blocks, [rec_pk, OP_CHECKSIG])
+        who = {"holder": "the holder alone", "key": "the recovery key", "external": "an outside key"}[recovery]
+        b_role = f"recovery: {who}, {recovery_blocks} blocks after funding"
     leaves = [
         ("A", leaf_a(holder, cos, threshold), f"normal spend: holder AND {threshold}-of-{len(cos)} co-signers"),
-        ("B", leaf_b(recovery_blocks, cos, threshold),
-         f"recovery: {threshold}-of-{len(cos)} co-signers alone, {recovery_blocks} blocks after funding"),
+        ("B", b_script, b_role),
     ]
     keys = {"holder": common.key_record(ctx.keystore, holder_id)}
+    if rec_record:
+        keys["recovery"] = rec_record
     for i, (kid, pk) in enumerate(parsed):
         keys[f"cosigner{i + 1}"] = {"id": kid, "pubkey": pk.hex()}
     lock = common.Lock.create(ctx.cfg, name, LOCK_TYPE, leaves, keys=keys,
-                              params={"threshold": threshold, "cosigners": [c.hex() for c in cos]},
+                              params={"threshold": threshold, "cosigners": [c.hex() for c in cos],
+                                      "recovery": recovery},
                               recovery_blocks=recovery_blocks)
     cosign_file = write_cosign_file(lock)
     return {
@@ -264,11 +280,30 @@ def new(ctx, name, cosigner_args, threshold, holder_key=None, recovery_blocks=co
         "lock_file": lock.path,
         "cosign_file": f"{cosign_file} (public: give it to the co-signers)",
         "holder_key": f"{holder_id} in {ctx.keystore.path}",
-        "policy": f"holder + {threshold} of {len(cos)} co-signers; recovery: {threshold} of {len(cos)} after "
-                  f"{recovery_blocks} blocks",
+        "policy": f"holder + {threshold} of {len(cos)} co-signers; {b_role}",
         "leaves": {n: f"{v['role']}: {v['asm']}" for n, v in lock.data["leaves"].items()},
         "next": [f"stx fund {lock.name} --sats N", f"stx multisig prepare {lock.name} --to ADDR[:SATS] ..."],
     }
+
+
+def single_key_recovery(lock):
+    """True when leaf B is `<csv> CSV DROP <key> CHECKSIG` (holder, recovery or outside key)."""
+    return common.parse_single_recovery(lock.leaf("B").script) is not None
+
+
+def recover(ctx, name, *, to=(), fee_rate=1.0, fee=None, outpoint=None):
+    """Leaf B of a one-key recovery: that key signs once the coin is `recovery_blocks` deep."""
+    lock = _load_multisig(ctx, name)
+    if not single_key_recovery(lock):
+        raise LockError(f"{lock.name}'s leaf B needs {lock.data['params']['threshold']} co-signers: "
+                        f"stx multisig prepare {lock.name} --recovery")
+    signer = common.recovery_signer(lock, "holder")
+    utxo = common.find_utxo(ctx, lock, outpoint, min_confirmations=lock.data["recovery_blocks"])
+    common.recovery_check(lock, utxo)
+    csv = lock.data["recovery_blocks"]
+    return common.spend_single(ctx, lock, leaf_name="B", signer_key_id=signer, payments=common.parse_to(ctx, to),
+                               sequence=csv, fee_rate=fee_rate, fee=fee, utxo=utxo,
+                               title=f"multisig {lock.name}: one-key recovery after {csv} blocks")
 
 
 def write_cosign_file(lock):
@@ -297,6 +332,8 @@ def _check_cosign_doc(doc):
     if lock.type != LOCK_TYPE or p2mr.address_of(lock.tree) != lock.address or lock.address != doc["address"]:
         raise LockError("cosign file: the scripts do not match its address")
     a, b = parse_leaf(lock.leaf("A").script), parse_leaf(lock.leaf("B").script)
+    if b is None and common.parse_single_recovery(lock.leaf("B").script):  # a one-key recovery leaf
+        b = dict(a or {}, kind="B")
     if not a or not b or a["kind"] != "A" or b["kind"] != "B" or a["cosigners"] != b["cosigners"] \
             or a["threshold"] != b["threshold"] or [c.hex() for c in a["cosigners"]] != doc["cosigners"] \
             or a["threshold"] != doc["threshold"]:
@@ -337,6 +374,8 @@ def join(ctx, cosign_file, key_id=None, ks=None):
 def prepare(ctx, name, *, to=(), fee_rate=1.0, fee=None, outpoint=None, op_return_text=None, recovery=False,
             out=None):
     lock = _load_multisig(ctx, name)
+    if recovery and single_key_recovery(lock):
+        raise LockError(f"{lock.name}'s leaf B needs one key, not the co-signers: stx multisig recover {lock.name}")
     leaf_name = "B" if recovery else "A"
     leaf = lock.leaf(leaf_name)
     cos, k = _cosigners(lock), lock.data["params"]["threshold"]
@@ -777,8 +816,12 @@ def register(sub):
                    help=f"leaf B delay (default {common.DEFAULT_RECOVERY_BLOCKS})")
     p.add_argument("--holder-hybrid", action="store_true",
                    help="make the holder key hybrid (type 0x07: secp256k1 + P-521 + SHRINCS)")
+    p.add_argument("--recovery", choices=["cosigners", "holder", "key", "external"], default="cosigners",
+                   help="who spends leaf B after the delay (default: k-of-n co-signers)")
+    p.add_argument("--recovery-pubkey", metavar="PUBHEX|PUBFILE.json", help="with --recovery external")
     p.set_defaults(func=lambda ctx, a: new(ctx, a.name, a.cosigner, a.threshold, a.holder_key, a.recovery_blocks,
-                                           a.holder_hybrid))
+                                           a.holder_hybrid, a.recovery,
+                                           parse_pubkey(a.recovery_pubkey)[1] if a.recovery_pubkey else None))
 
     p = ms.add_parser("join", help="co-signer: check a NAME.cosign.json and keep a lock file copy (for recovery)")
     p.add_argument("cosign_file")
@@ -799,6 +842,13 @@ def register(sub):
     p.set_defaults(func=lambda ctx, a: prepare(ctx, a.name, to=a.to, fee_rate=a.fee_rate, fee=a.fee,
                                                outpoint=a.outpoint, op_return_text=a.op_return_text,
                                                recovery=a.recovery, out=a.out))
+
+    p = ms.add_parser("recover", help="leaf B with one key (holder or recovery key) after the delay")
+    p.add_argument("name")
+    p.add_argument("--to", action="append", metavar="ADDR[:SATS]", help="default: the P2MR wallet")
+    p.add_argument("--fee-rate", type=float, default=1.0)
+    p.add_argument("--outpoint", metavar="TXID:N")
+    p.set_defaults(func=lambda ctx, a: recover(ctx, a.name, to=a.to, fee_rate=a.fee_rate, outpoint=a.outpoint))
 
     p = ms.add_parser("cosign", help="co-signer: check a request yourself, apply your policy, sign")
     p.add_argument("request")

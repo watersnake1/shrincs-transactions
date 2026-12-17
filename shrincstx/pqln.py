@@ -37,11 +37,13 @@ import time
 from . import config
 
 ROOT = config.ROOT
-PQLN_DIR = os.path.join(ROOT, "external", "py-pqln")
+# The frozen app bundles the pqln package itself (importable as is); a checkout has the submodule.
+PQLN_DIR = getattr(sys, "_MEIPASS", None) if config.frozen() else os.path.join(ROOT, "external", "py-pqln")
 FW_DIR = os.path.join(ROOT, "shrincstx", "vendor", "test_framework")
-LAYOUT = os.path.join(ROOT, ".pqln", "bitcoin-dev")
-LN_DIR = os.path.join(ROOT, "ln")
+LAYOUT = os.path.join(config.app_home(), "pqln-layout") if config.is_app() else os.path.join(ROOT, ".pqln", "bitcoin-dev")
+LN_DIR = os.environ.get("SHRINCSNET_LN_DIR") or os.path.join(config.data_root(), "ln")
 BASE_PORT = 39735  # node k listens for peers on BASE_PORT + 10k and for control on the port after it
+APP_BASE_PORT = 39935  # the installed app's nodes: a separate range
 SIGNET_RPCPORT = 38332
 
 
@@ -56,6 +58,8 @@ def _symlink(target, link):
 
 def setup(cfg):
     """Check the submodule and (re)build the symlink layout; return the environment for pqln."""
+    if config.frozen():
+        return dict(os.environ)  # the binary bundles pqln and the test framework
     if not os.path.exists(os.path.join(PQLN_DIR, "pqln", "node.py")):
         sys.exit("external/py-pqln is empty: run `git submodule update --init`")
     _symlink(FW_DIR, os.path.join(LAYOUT, "test", "functional", "test_framework"))
@@ -89,12 +93,25 @@ def _ports(name):
             if os.path.exists(p):
                 with open(p) as f:
                     used.add(json.load(f)["peer"])
-    peer = next(BASE_PORT + 10 * k for k in range(100) if BASE_PORT + 10 * k not in used)
+    base = APP_BASE_PORT if config.is_app() else BASE_PORT
+    peer = next(base + 10 * k for k in range(100)
+                if base + 10 * k not in used and _free(base + 10 * k) and _free(base + 10 * k + 1))
     ports = {"peer": peer, "control": peer + 1}
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         json.dump(ports, f)
     return ports
+
+
+def _free(port):
+    """Nothing listens on 127.0.0.1:port (another app or a node of a repository checkout)."""
+    import socket
+    with socket.socket() as sock:
+        try:
+            sock.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
 
 
 def _has(args, flag):
@@ -108,11 +125,12 @@ def node_argv(cfg, name, extra):
         ("--datadir", os.path.join(LN_DIR, name)),
         ("--network", "signet"),
         ("--bitcoin-datadir", cfg.datadir or os.path.expanduser("~/.bitcoin")),
-        ("--rpcport", _conf_value(cfg, "rpcport") or str(SIGNET_RPCPORT)),
-        ("--wallet", cfg.wallet),  # pqln needs a loaded bitcoind wallet for its RPC URL
+        ("--rpcport", _conf_value(cfg, "rpcport") or str(getattr(cfg, "rpcport", None) or SIGNET_RPCPORT)),
         ("--peer-port", str(ports["peer"])),
         ("--control-port", str(ports["control"])),
     ]
+    if not getattr(cfg, "app", False):
+        defaults.append(("--wallet", cfg.wallet))  # the app has no bitcoind wallet (pqln runs --pq-wallet)
     argv = [a for flag, value in defaults if not _has(extra, flag) for a in (flag, value)]
     # Coins stay in P2MR outputs: fund from, close to and sweep into the node's P2MR address.
     if "--classical-wallet" in extra:
@@ -161,7 +179,8 @@ def _pid(name):
             cmd = f.read().split(b"\0")
     except (OSError, ValueError):
         return None
-    return pid if b"pqln.node" in cmd and os.path.join(LN_DIR, name).encode() in cmd else None
+    marker = b"pqln.node" in cmd or b"_pqln-node" in cmd  # python -m pqln.node, or the frozen app
+    return pid if marker and os.path.join(LN_DIR, name).encode() in cmd else None
 
 
 def _call(name, method, *params, timeout=10):
@@ -171,28 +190,94 @@ def _call(name, method, *params, timeout=10):
     return call(control_port(name), method, *params, timeout=timeout)
 
 
-def start(cfg, env, name, extra):
+def _node_cmd():
+    return [sys.executable, "_pqln-node"] if config.frozen() else [sys.executable, "-m", "pqln.node"]
+
+
+def start_node(cfg, env, name, extra, seed_hex=None, wait=60):
+    """Start node NAME in the background and wait for its control port; returns getinfo. seed_hex: the node
+    seed, passed over a pipe (--seed-fd) so it is never written in ln/NAME. Raises PqlnError."""
     if _pid(name):
-        sys.exit(f"{name} is already running (pid {_pid(name)})")
+        raise PqlnError(f"{name} is already running (pid {_pid(name)})")
     extra = _saved_options(name, extra)
-    args = [sys.executable, "-m", "pqln.node", *node_argv(cfg, name, extra)]
+    for which in ("peer", "control"):
+        if not _free(_ports(name)[which]):
+            raise PqlnError(f"port {_ports(name)[which]} ({which}) of {name} is in use by another program; "
+                            f"edit {_node_file(name, 'pqln-ports.json')}")
+    args = [*_node_cmd(), *node_argv(cfg, name, extra)]
+    pass_fds, wfd = (), None
+    if seed_hex:
+        rfd, wfd = os.pipe()
+        args += ["--seed-fd", str(rfd)]
+        pass_fds = (rfd,)
     log = open(_node_file(name, "stdout.log"), "ab")
-    proc = subprocess.Popen(args, cwd=PQLN_DIR, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                            start_new_session=True)  # keeps running after this shell exits
+    proc = subprocess.Popen(args, cwd=PQLN_DIR or None, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                            start_new_session=True, pass_fds=pass_fds)  # keeps running after this shell exits
+    if seed_hex:
+        os.close(rfd)
+        with os.fdopen(wfd, "w") as w:
+            w.write(seed_hex + "\n")
     with open(_node_file(name, "pqln.pid"), "w") as f:
         f.write(str(proc.pid))
-    for _ in range(120):
+    for _ in range(wait * 2):
         if proc.poll() is not None:
-            sys.exit(f"{name} exited at start (code {proc.returncode}); see {_node_file(name, 'node.log')}")
+            raise PqlnError(f"{name} exited at start (code {proc.returncode}); see {_node_file(name, 'node.log')}")
         try:
             info = _call(name, "getinfo")
-            break
         except OSError:
             time.sleep(0.5)
-    else:
-        sys.exit(f"{name} did not answer on its control port; see {_node_file(name, 'node.log')}")
-    print(f"{name} running (pid {proc.pid}): node_id {info['node_id']}, proposal {info['proposal']}, "
+            continue
+        if seed_hex:
+            import hashlib
+            expect = hashlib.sha256(bytes.fromhex(seed_hex) + b"pqln/node_id").hexdigest()
+            if info.get("node_id") != expect:
+                raise PqlnError(f"another node answers on {name}'s control port {control_port(name)}")
+        return info
+    raise PqlnError(f"{name} did not answer on its control port; see {_node_file(name, 'node.log')}")
+
+
+APP_NODE = "main"
+
+
+def app_seed(ks, name):
+    """The app's Lightning node seed: random, kept encrypted in the keystore (never in ln/NAME)."""
+    import secrets
+    key = f"ln-seed-{name}"
+    v = ks.get_secret(key)
+    if v is None:
+        v = secrets.token_hex(32)
+        ks.put_secret(key, v)
+    return v
+
+
+def app_start(ctx, name=APP_NODE, proposal=None):
+    """Start the app's Lightning node (if it is not running): --pq-wallet, seed over a pipe."""
+    if _pid(name):
+        return _call(name, "getinfo")
+    extra = ["--pq-wallet"] + (["--proposal", proposal] if proposal else [])
+    return start_node(ctx.cfg, setup(ctx.cfg), name, extra, seed_hex=app_seed(ctx.keystore, name))
+
+
+def start(cfg, env, name, extra):
+    try:
+        info = start_node(cfg, env, name, extra)
+    except PqlnError as e:
+        sys.exit(str(e))
+    print(f"{name} running (pid {_pid(name)}): node_id {info['node_id']}, proposal {info['proposal']}, "
           f"peers on {info['peer_port']}, control on {control_port(name)}; log {_node_file(name, 'node.log')}")
+
+
+def stop_node(name):
+    """SIGTERM node NAME and wait for it; True if it stopped."""
+    pid = _pid(name)
+    if not pid:
+        return True
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(40):
+        if not _pid(name):
+            return True
+        time.sleep(0.25)
+    return False
 
 
 def stop(name):

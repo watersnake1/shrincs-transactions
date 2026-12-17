@@ -18,8 +18,8 @@ from test_framework.messages import tx_from_hex  # noqa: E402
 class ScriptedIO:
     """Answers forms and confirmations from lists; records what the user would have seen."""
 
-    def __init__(self, forms=(), confirms=()):
-        self.forms, self.confirms = list(forms), list(confirms)
+    def __init__(self, forms=(), confirms=(), chooses=()):
+        self.forms, self.confirms, self.chooses = list(forms), list(confirms), list(chooses)
         self.errors, self.confirmed, self.shown, self.progressed = [], [], [], []
 
     def form(self, title, fields, values=None, error=None, intro=()):
@@ -38,6 +38,11 @@ class ScriptedIO:
 
     def show(self, title, lines):
         self.shown.append((title, list(lines)))
+
+    def choose(self, title, options):
+        """Answers are option values, or a function picking one from the options."""
+        a = self.chooses.pop(0)
+        return a(options) if callable(a) else a
 
     def progress(self, text):
         self.progressed.append(text)
@@ -58,8 +63,8 @@ class TestActions(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_action(self, name, *args, forms=(), confirms=()):
-        io = ScriptedIO(forms, confirms)
+    def run_action(self, name, *args, forms=(), confirms=(), chooses=()):
+        io = ScriptedIO(forms, confirms, chooses)
         return getattr(actions.Actions(self.ctx, io), name)(*args), io
 
     def test_new_wallet_reasks_until_valid(self):
@@ -100,8 +105,10 @@ class TestActions(unittest.TestCase):
     def test_psbt_create_sign_broadcast(self):
         pqwallet.create_wallet(self.ctx, "savings")
         to = common.wallet_lock(pqwallet.ctx_for(self.ctx, "savings")).address
-        res, _ = self.run_action("psbt_create", forms=[{"wallet": "wallet", "to": to, "sats": "250000",
-                                                        "fee_rate": "1", "note": "move to savings"}])
+        res, _ = self.run_action("psbt_create", chooses=[("add", "pay"), ("settings",), ("review",)],
+                                 forms=[{"to": to, "sats": "250000"},
+                                        {"wallet": "wallet", "fee_rate": "1", "note": "move to savings"}],
+                                 confirms=[True])
         path = res["file"]
         self.assertEqual(self.node.sent, [])
         res, io = self.run_action("psbt_sign", path, confirms=[True, True])
@@ -120,6 +127,74 @@ class TestActions(unittest.TestCase):
         self.assertTrue(os.path.exists(res["file"]))
         self.run_action("psbt_delete", res["file"], confirms=[True])
         self.assertFalse(os.path.exists(res["file"]))
+
+    def test_psbt_builder_with_lock_outputs(self):
+        """One PSBT paying an address, a new address of a wallet, a new password lock and a new multisig, each
+        lock with its own recovery leaf; broadcasting it records every lock's funding."""
+        from shrincstx.locks import multisig
+        pqwallet.create_wallet(self.ctx, "savings")
+        to = common.wallet_lock(pqwallet.ctx_for(self.ctx, "savings")).address
+        pw = {"name": "gift", "variant": "sig", "secret": "random", "rec_who": "key", "recovery": "2d",
+              "sats": "60000"}
+        ms = {"name": "board", "threshold": "2", "local": "3", "external": "", "kind": "shrincs",
+              "rec_who": "holder", "recovery": "12h", "sats": "70000"}
+        res, io = self.run_action(
+            "psbt_create",
+            chooses=[("add", "pay"), ("add", "mine"), ("add", "pwlock"), ("add", "multisig"), ("add", "pwlock"),
+                     ("edit", 0), "amount", ("review",)],
+            forms=[{"to": to, "sats": "40000"}, {"target": "savings", "label": "from psbt", "sats": "30000"},
+                   pw, {**ms, "rec_who": "external"}, ms, {**pw, "name": "gift"}, None, {"sats": "45000"}],
+            confirms=[True])
+        self.assertIn("enter the outside recovery key", io.errors[0])
+        self.assertIn("gift is already an output of this PSBT", io.errors[1])
+        review = "\n".join(io.confirmed[0][1])
+        self.assertIn("B: 1152 CSV DROP <new key gift-recovery> CHECKSIG", review)
+        self.assertIn("B: 288 CSV DROP <holder> CHECKSIG", review)
+        gift, board = common.Lock.load(self.ctx.cfg, "gift"), common.Lock.load(self.ctx.cfg, "board")
+        self.assertEqual(gift.data["params"]["pending_psbt"], res["file"])
+        self.assertEqual(gift.data["keys"]["recovery"]["id"], "gift-recovery")
+        self.assertTrue(multisig.single_key_recovery(board))
+        self.assertEqual(self.node.sent, [])
+
+        self.run_action("psbt_sign", res["file"], confirms=[True, True])
+        tx = tx_from_hex(self.node.sent[-1])
+        outs = {bytes(o.scriptPubKey): o.nValue for o in tx.vout}
+        self.assertEqual(outs[gift.spk], 60000)
+        self.assertEqual(outs[board.spk], 70000)
+        self.assertEqual(outs[self.node.address_spk(to)], 45000)
+        self.assertEqual(len(tx.vout), 5)  # 4 outputs + change
+        for name in ("gift", "board"):
+            f = common.Lock.load(self.ctx.cfg, name).data["fundings"]
+            self.assertEqual([x["txid"] for x in f], [tx.txid_hex])
+
+    def test_recovery_leaf_variants_spend_with_the_right_key(self):
+        from shrincstx import p2mr
+        from shrincstx.locks import multisig
+        pw = {"name": "pk", "variant": "sig", "secret": "random", "rec_who": "key", "recovery": "3", **self.FUND}
+        self.run_action("new_pwlock", forms=[pw], confirms=[True, True])
+        ms = {"name": "mh", "threshold": "1", "local": "2", "external": "", "kind": "shrincs", "rec_who": "holder",
+              "recovery": "4", **self.FUND}
+        self.run_action("new_multisig", forms=[ms], confirms=[True, True])
+        outside = multisig.keygen(self.ctx, "outsider", out=os.path.join(self.tmp.name, "o.pub.json"))
+        ext = {**pw, "name": "px", "rec_who": "external", "rec_key": outside["public_file"]}
+        self.run_action("new_pwlock", forms=[ext], confirms=[True, True])
+        for name, depth, action, form in (("pk", 3, "pwlock_recover", {"dest": "wallet"}),
+                                          ("mh", 4, "multisig_spend", {"leaf": "B", "dest": "wallet"})):
+            lock = common.Lock.load(self.ctx.cfg, name)
+            f = lock.data["fundings"][0]
+            sats, spk, _ = self.node.utxos[(f["txid"], f["vout"])]
+            self.node.add_utxo(f["txid"], f["vout"], sats, spk, confirmations=depth)
+            self.run_action(action, name, forms=[form], confirms=[True])
+            tx = tx_from_hex(self.node.sent[-1])
+            self.assertEqual(tx.vin[0].nSequence, depth)
+            signer = {"pk": "pk-recovery", "mh": "mh-holder"}[name]
+            stack = tx.wit.vtxinwit[0].scriptWitness.stack
+            self.assertEqual(stack[-2], bytes(lock.leaf("B").script))
+            spent = [p2mr.spent_output(sats, spk)]
+            self.assertTrue(p2mr.verify_input_sig(self.ctx.keystore.pubkey(signer), stack[0], tx, spent, 0,
+                                                  lock.leaf("B")))
+        with self.assertRaisesRegex(common.LockError, "outside key"):
+            self.run_action("pwlock_recover", "px")
 
     # ------------------------------------------------------------ locks
     FUND = {"wallet": "wallet", "sats": "200000", "fee_rate": "1"}

@@ -42,6 +42,16 @@ class Cancelled(Exception):
     pass
 
 
+MIN_PASSWORD = 10
+
+
+def _password_rules(pw, again):
+    if len(pw) < MIN_PASSWORD:
+        raise ValueError(f"the password needs {MIN_PASSWORD} characters or more")
+    if pw != again:
+        raise ValueError("the two passwords differ")
+
+
 class Actions:
     def __init__(self, ctx, io):
         self.ctx, self.io = ctx, io
@@ -149,6 +159,137 @@ class Actions:
             return wctx, [Payment(spk, sats, v["to"])], trailing, self._rate(v["fee_rate"]), v.get("note", "")
         return self._ask(title, fields, check)
 
+    # ---------------------------------------------------------------- keystore and app
+    def unlock(self):
+        ks = self.ctx.keystore
+        if not ks.is_locked:
+            return {"title": "the keystore is already unlocked"}
+
+        def check(v):
+            ks.unlock(v["password"])
+            return True
+        self._ask("Unlock the keystore", [Field("password", "Password", kind="secret")], check,
+                  intro=["Signing, new keys and lock passwords need the keystore's password."])
+        return None
+
+    def lock_keystore(self):
+        self.ctx.keystore.lock()
+        return {"title": "keystore locked", "note": "the password is asked again before the next signature"}
+
+    def change_password(self):
+        ks = self.ctx.keystore
+
+        def check(v):
+            if not ks.check_password(v["old"]):
+                raise ValueError("the current password is wrong")
+            _password_rules(v["new"], v["again"])
+            return v["old"], v["new"]
+        old, new = self._ask("Change the keystore password", [
+            Field("old", "Current password", kind="secret"),
+            Field("new", "New password", kind="secret", hint="10 characters or more"),
+            Field("again", "New password again", kind="secret")], check)
+        self.io.progress("re-encrypting the data key (scrypt)…")
+        ks.change_password(old, new)
+        return {"title": "password changed", "note": "only the key that seals your keys changed; nothing else moved"}
+
+    def show_words(self):
+        ks = self.ctx.keystore
+        if not ks.has_master():
+            return {"title": "this keystore has no recovery phrase",
+                    "note": "its keys are random: back them up with Export backup"}
+        self._confirm("Show the recovery phrase?", [
+            "Anyone who sees these words can take the default wallet's coins.",
+            "Make sure nobody is looking at your screen."])
+        words, pp = ks.mnemonic()
+        w = words.split()
+        lines = [f"  {i + 1:2}. {w[i]:<10}  {i + 9:2}. {w[i + 8]:<10}  {i + 17:2}. {w[i + 16]}" for i in range(8)]
+        lines += ["", "with a passphrase (25th word) you set yourself" if pp else "no passphrase"]
+        self.io.show("Recovery phrase", lines)
+        return None
+
+    def export_backup(self):
+        from . import backup
+        ks, cfg = self.ctx.keystore, self.ctx.cfg
+        root = os.path.dirname(cfg.locks_dir)
+        default = os.path.join(root, "backups", f"shrincs-wallet-{common.now()[:10]}.backup")
+
+        def check(v):
+            if not ks.check_password(v["password"]):
+                raise ValueError("wrong password")
+            path = os.path.abspath(os.path.expanduser(v["path"] or default))
+            if os.path.exists(path):
+                raise ValueError(f"{path} exists; choose another file")
+            return path, v["password"]
+        path, pw = self._ask("Export an encrypted backup", [
+            Field("path", "File", default),
+            Field("password", "Keystore password (seals the backup)", kind="secret")], check, intro=[
+            "Saves what the recovery phrase cannot rebuild: the keystore (still encrypted), lock files,",
+            "PSBTs and Lightning channel state. A backup brought back signs statelessly only."])
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        self.io.progress("writing the backup…")
+        size = backup.export(root, path, pw)
+        return {"title": "backup written", "file": path, "size": f"{size:,} bytes before encryption",
+                "next": ["copy it somewhere safe (another disk); it opens only with this password"]}
+
+    def faucet_claim(self, wallet=None):
+        from . import faucet
+        info = None
+        try:
+            info = faucet.info(self.ctx.cfg)
+        except Exception:  # noqa: BLE001
+            pass
+
+        def check(v):
+            sats = self._int(v["sats"], "amount", 10_000) if v["sats"] else None
+            if sats and sats > 100_000_000:
+                raise ValueError("the faucet gives at most 100,000,000 sats per claim")
+            return self._wctx(v["wallet"]), sats
+        wctx, sats = self._ask("Claim test coins", [
+            self._wallet_field(wallet, label="Into wallet"),
+            Field("sats", "Amount (sats)", "10000000", hint="10,000 to 100,000,000; one claim per 15 minutes")],
+            check, intro=[f"From {self.ctx.cfg.faucet}: it asks for a small proof of work (a second or two)."]
+            + ([f"faucet balance: {info.get('balance', '?')}"] if isinstance(info, dict) and info.get("balance") else []))
+        w = common.wallet_lock(wctx)
+        self.io.progress("solving the faucet's proof of work…")
+        res = faucet.claim(self.ctx.cfg, w.address, sats)
+        pqwallet.record_incoming(wctx, res["txid"], "faucet", w)
+        return {"title": "test coins on their way", "into": f"{w.name} ({w.address})", "txid": res["txid"],
+                "links": {"tx": self.ctx.cfg.tx_url(res["txid"])},
+                "next": ["they count once the transaction confirms (a block every 150 s)"]}
+
+    def ln_start_app(self):
+        from . import config as config_mod
+        self.io.progress("starting the Lightning node…")
+        info = pqln.app_start(self.ctx, proposal=self.ctx.cfg.setting("SHRINCSNET_LN_PROPOSAL") or None)
+        config_mod.save_setting("SHRINCSNET_LIGHTNING", "1")
+        return {"title": "Lightning node running", "node_id": info["node_id"], "proposal": info["proposal"],
+                "peers_on": f"127.0.0.1:{info['peer_port']}",
+                "next": ["o opens a channel, funded from a P2MR wallet in one transaction"]}
+
+    def ln_stop_app(self):
+        from . import config as config_mod
+        self._confirm("Stop the Lightning node?", [
+            "While it is stopped it cannot react if a peer broadcasts an old channel state:",
+            "start it again within the channels' delay (to_self_delay, a few hours)."])
+        pqln.stop_node(pqln.APP_NODE)
+        config_mod.save_setting("SHRINCSNET_LIGHTNING", "0")
+        return {"title": "Lightning node stopped"}
+
+    def node_status(self):
+        from . import managed_node
+        i = managed_node.info(self.ctx.cfg)
+        if not i:
+            return {"title": "the node is not running"}
+        return {"title": "SHRINCSnet node", "status": managed_node.progress_line(i),
+                "pruned": f"{'yes' if i.get('pruned') else 'no'}, {i.get('size_on_disk', 0) / 1e9:.2f} GB on disk",
+                "datadir": self.ctx.cfg.datadir or "(default)"}
+
+    def node_stop(self):
+        from . import managed_node
+        self._confirm("Stop the node?", ["Balances and sending need it. It starts again with the app."])
+        managed_node.stop(self.ctx.cfg)
+        return {"title": "node stopping"}
+
     # ---------------------------------------------------------------- wallets
     def new_wallet(self):
         def check(v):
@@ -215,16 +356,166 @@ class Actions:
         self._confirm("Delete this PSBT file?", [path, f"status: {ps.status()}",
                                                  "a PSBT holds no secrets; deleting it signs or cancels nothing"])
         os.remove(path)
-        return {"title": "PSBT deleted", "file": path}
+        res = {"title": "PSBT deleted", "file": path}
+        pending = [lk for lk in common.all_locks(self.ctx.cfg) if lk.data["params"].get("pending_psbt") == path
+                   and not lk.data["fundings"] and not ps.meta().get("broadcast")]
+        if pending and self.io.confirm("Delete the locks made for it?", [
+                f"{lk.type} lock {lk.name} ({lk.address}): never funded" for lk in pending] + [
+                "their keys stay in the keystore; the lock files go"]):
+            for lk in pending:
+                os.remove(lk.path)
+            res["locks_deleted"] = [lk.name for lk in pending]
+        return res
 
+    # A PSBT with several outputs: payments to addresses, new addresses of my wallets, and new password or
+    # multisig locks (each with its own recovery leaf). Locks and addresses are made only when the PSBT is,
+    # after the review; until then the plan uses a placeholder P2MR output of the same size.
     def psbt_create(self, wallet=None):
-        wctx, payments, trailing, rate, note = self._payment("Create a quantum-safe PSBT", wallet, note_field=True)
-        ps, plan = psbt.create(wctx, payments, trailing=trailing, fee_rate=rate, note=note)
+        outputs = []
+        settings = {"wallet": self._wallet_field(wallet).default, "fee_rate": 1.0, "op_return": "", "note": ""}
+        while True:
+            total = sum(o["sats"] for o in outputs)
+            opts = [(f"  #{i + 1}  {o['sats']:>13,} sats  {o['label']}", ("edit", i)) for i, o in enumerate(outputs)]
+            opts += [("+ Payment to an address", ("add", "pay")),
+                     ("+ Payment to a new address of one of my wallets", ("add", "mine")),
+                     ("+ Password-locked output (new lock)", ("add", "pwlock")),
+                     ("+ Multisig output (new lock)", ("add", "multisig")),
+                     (f"  Settings: from wallet {settings['wallet']}, {settings['fee_rate']:g} sat/vB"
+                      + (", OP_RETURN" if settings["op_return"] else "") + (", note" if settings["note"] else ""),
+                      ("settings",)),
+                     ("= Review and create the PSBT", ("review",))]
+            choice = self.io.choose(f"Build a PSBT: {len(outputs)} output(s), {total:,} sats + change", opts)
+            if choice is None:
+                raise Cancelled()
+            try:
+                if choice[0] == "add":
+                    out = self._builder_output(choice[1], settings, {o["name"] for o in outputs if o.get("name")})
+                    if out:
+                        outputs.append(out)
+                elif choice[0] == "edit":
+                    act = self.io.choose(f"Output #{choice[1] + 1}: {outputs[choice[1]]['label']}",
+                                         [("Remove it", "remove"), ("Change the amount", "amount"), ("Back", None)])
+                    if act == "remove":
+                        outputs.pop(choice[1])
+                    elif act == "amount":
+                        outputs[choice[1]]["sats"] = self._ask("Amount", [Field(
+                            "sats", "Amount (sats)", str(outputs[choice[1]]["sats"]), "int")],
+                            lambda v: self._int(v["sats"], "amount", common.DUST_LIMIT))
+                elif choice[0] == "settings":
+                    settings.update(self._builder_settings(settings))
+                elif choice[0] == "review":
+                    if not outputs:
+                        self.io.show("Nothing to pay yet", ["Add at least one output."])
+                        continue
+                    res = self._builder_review(outputs, settings)
+                    if res:
+                        return res
+            except Cancelled:
+                continue
+
+    def _builder_settings(self, cur):
+        def check(v):
+            data = v["op_return"].encode()
+            if len(data) > 80:
+                raise ValueError(f"OP_RETURN text is {len(data)} bytes; at most 80")
+            return {"wallet": v["wallet"], "fee_rate": self._rate(v["fee_rate"]), "op_return": v["op_return"],
+                    "note": v["note"]}
+        return self._ask("PSBT settings", [
+            self._wallet_field(cur["wallet"], label="Pay from wallet"),
+            Field("fee_rate", "Fee rate (sat/vB)", f"{cur['fee_rate']:g}", "float"),
+            Field("op_return", "OP_RETURN text (optional)", cur["op_return"]),
+            Field("note", "Note kept in the PSBT (optional)", cur["note"])], check,
+            intro=["Change returns to the paying wallet."])
+
+    def _builder_output(self, kind, settings, taken):
+        amount = Field("sats", "Amount into it (sats)", "100000", "int")
+
+        def amount_check(v):
+            return {"sats": self._int(v["sats"], "amount", common.DUST_LIMIT)}
+        if kind == "pay":
+            def check(v):
+                if not v["to"]:
+                    raise ValueError("enter the address to pay")
+                spk = self.ctx.node.address_spk(v["to"])
+                safe = common.is_p2mr_spk(spk)
+                return {"kind": "pay", "spk": spk, "sats": self._int(v["sats"], "amount", common.DUST_LIMIT),
+                        "label": v["to"] + ("" if safe else "  !! NOT quantum-safe (not P2MR)")}
+            return self._ask("Payment to an address", [
+                Field("to", "Address", hint="tb1z… stays quantum-safe; other addresses are flagged"),
+                Field("sats", "Amount (sats)", kind="int")], check)
+        if kind == "mine":
+            def check(v):
+                return {"kind": "mine", "wallet": v["target"], "note": v["label"],
+                        "sats": self._int(v["sats"], "amount", common.DUST_LIMIT),
+                        "label": f"new address of my wallet {v['target']}" + (f" ({v['label']})" if v["label"] else "")}
+            return self._ask("Payment to one of my wallets", [
+                self._wallet_field(settings["wallet"], key="target", label="To wallet"),
+                Field("label", "Address label (optional)"),
+                Field("sats", "Amount (sats)", kind="int")], check,
+                intro=["A new receive address of that wallet is made when the PSBT is created."])
+        if kind == "pwlock":
+            spec = self.pwlock_spec(funding=False, title="Password-locked output", extra_fields=[amount],
+                                    extra_check=amount_check, taken=taken)
+            return {"kind": "pwlock", "spec": spec, "sats": spec["sats"], "name": spec["name"],
+                    "label": f"new password lock {spec['name']} (recovery: {spec['rec_who']}, "
+                             f"{common.describe_delay(spec['rb'])})"}
+        spec = self.multisig_spec(funding=False, title="Multisig output", extra_fields=[amount],
+                                  extra_check=amount_check, taken=taken)
+        n = len(spec["ids"]) + len(spec["ext"])
+        return {"kind": "multisig", "spec": spec, "sats": spec["sats"], "name": spec["name"],
+                "label": f"new multisig {spec['name']}: holder + {spec['k']} of {n} (recovery: {spec['rec_who']}, "
+                         f"{common.describe_delay(spec['rb'])})"}
+
+    def _builder_review(self, outputs, settings):
+        wctx = self._wctx(settings["wallet"])
+        trailing = [common.op_return_output(settings["op_return"].encode())] if settings["op_return"] else []
+        # Plan with placeholders (same size as the real P2MR outputs) to show the fee before making anything.
+        draft = [Payment(o.get("spk") or self._PLACEHOLDER_P2MR, o["sats"], o["label"]) for o in outputs]
+        plan = pqwallet.plan_pay(wctx, draft, trailing=trailing, fee_rate=settings["fee_rate"],
+                                 counter_slack=psbt.COUNTER_SLACK)
+        lines = [f"from P2MR wallet {plan['lock'].name}: {len(plan['coins'])} coin(s), "
+                 f"{sum(u.sats for u in plan['coins']):,} sats; change returns to it",
+                 f"fee about {plan['fee']:,} sats at {settings['fee_rate']:g} sat/vB", ""]
+        for i, o in enumerate(outputs):
+            lines.append(f"#{i + 1} {o['sats']:,} sats -> {o['label']}")
+            if o["kind"] == "pwlock":
+                lines += ["     " + x for x in self.pwlock_lines(o["spec"])]
+            elif o["kind"] == "multisig":
+                lines += ["     " + x for x in self.multisig_lines(o["spec"])]
+        if settings["op_return"]:
+            lines.append(f"OP_RETURN {settings['op_return']!r}")
+        lines += ["", "Creating it makes the new locks' keys and lock files and the new addresses now;",
+                  "nothing is signed and no SHRINCS counter is used until you sign the PSBT."]
+        if not self.io.confirm("Create this PSBT?", lines):
+            return None
+        payments, made = [], []
+        for o in outputs:
+            if o["kind"] == "pay":
+                payments.append(Payment(o["spk"], o["sats"], o["label"]))
+                continue
+            if o["kind"] == "mine":
+                r = pqwallet.new_address(self._wctx(o["wallet"]), label=o.get("note") or "PSBT")
+                addr = r["address"]
+                payments.append(Payment(self.ctx.node.address_spk(addr), o["sats"], f"{addr} (wallet {o['wallet']})"))
+                made.append(f"new address of {o['wallet']}: {addr}")
+                continue
+            res = self.pwlock_make(o["spec"]) if o["kind"] == "pwlock" else self.multisig_make(o["spec"])
+            lock = common.Lock.load(self.ctx.cfg, o["name"])
+            payments.append(Payment(lock.spk, o["sats"], f"{lock.name} ({lock.type} lock)"))
+            made.append(f"{lock.type} lock {lock.name}: {lock.address}")
+            for w in res.get("warnings", []):
+                made.append(f"  ! {w}")
+        ps, _ = psbt.create(wctx, payments, trailing=trailing, fee_rate=settings["fee_rate"], note=settings["note"])
         path = psbt.save(self.ctx.cfg, ps)
+        for o in outputs:
+            if o.get("name"):
+                lk = common.Lock.load(self.ctx.cfg, o["name"])
+                lk.data["params"]["pending_psbt"] = path
+                lk.save()
         return {"title": "PSBT created (nothing signed, no counter used)", "file": path,
+                "made": made or "nothing new (payments only)",
                 "summary": psbt.lines(psbt.describe(wctx, ps, check_node=False)),
-                "base64": f"{len(ps.to_base64())} characters, in the file",
-                "next": ["PSBTs view: Enter on it to sign, then broadcast",
+                "next": ["PSBTs view: Enter on it to sign, then broadcast; broadcasting records the locks' funding",
                          f"or: stx psbt sign {path} --broadcast"]}
 
     def psbt_import(self):
@@ -386,10 +677,37 @@ class Actions:
         return name
 
     def _recovery(self, text):
-        rb = self._int(text, "recovery delay", 1)
-        if rb > common.MAX_CSV_BLOCKS:
-            raise ValueError(f"recovery delay: at most {common.MAX_CSV_BLOCKS:,} blocks (BIP 68)")
-        return rb
+        return common.parse_delay(text)
+
+    @staticmethod
+    def _recovery_fields(kind):
+        """Leaf B (the recovery leaf): who signs it, an outside key, and the delay."""
+        who = ["owner", "key", "external"] if kind == "pwlock" else ["cosigners", "holder", "key", "external"]
+        return [Field("rec_who", "Recovery leaf (B) signer", who[0], "choice",
+                      [(w, common.RECOVERY_CHOICES[w]) for w in who]),
+                Field("rec_key", "Outside recovery key", hint="only with 'an outside key': pubkey hex or KEY.pub.json"),
+                Field("recovery", "Recovery delay", str(common.DEFAULT_RECOVERY_BLOCKS),
+                      hint="blocks (576), or 12h, 4d, 2w; at most 65535 blocks (about 113 days)")]
+
+    @staticmethod
+    def _recovery_values(v):
+        """(delay blocks, who, outside public key or None) from the recovery fields."""
+        rb = common.parse_delay(v["recovery"])
+        if v["rec_who"] == "external":
+            if not v["rec_key"]:
+                raise ValueError("enter the outside recovery key (or choose another recovery signer)")
+            return rb, "external", multisig.parse_pubkey(v["rec_key"])[1]
+        if v["rec_key"]:
+            raise ValueError("an outside recovery key goes with 'an outside key'; clear it or change the signer")
+        return rb, v["rec_who"], None
+
+    @staticmethod
+    def _recovery_line(spec, own):
+        who = {"owner": f"<{own}>", "holder": "<holder>", "key": f"<new key {spec['name']}-recovery>",
+               "external": f"<outside key {spec['rec_pk'][1:7].hex() if spec['rec_pk'] else ''}…>"}
+        if spec["rec_who"] == "cosigners":
+            return f"  B: {spec['rb']} CSV DROP <c1> CHECKSIG … <k> NUMEQUAL   ({common.describe_delay(spec['rb'])})"
+        return f"  B: {spec['rb']} CSV DROP {who[spec['rec_who']]} CHECKSIG   ({common.describe_delay(spec['rb'])})"
 
     def _fund_fields(self, wallet, optional=True):
         wf = self._wallet_field(wallet, label="Fund from wallet")
@@ -490,9 +808,13 @@ class Actions:
         return f"coin {utxo.outpoint} ({utxo.sats:,} sats, {utxo.confirmations} confirmation(s))"
 
     # ---------------------------------------------------------------- password locks
-    def new_pwlock(self, wallet=None):
+    def pwlock_spec(self, wallet=None, funding=True, title="New password-locked output", extra_fields=(),
+                    extra_check=None, taken=()):
+        """Ask for a password lock (nothing is made yet): a spec for pwlock_lines / pwlock_make."""
         def check(v):
             name, pw = self._lock_name(v["name"]), None
+            if name in taken:
+                raise ValueError(f"{name} is already an output of this PSBT")
             if v["secret"] == "typed":
                 pw = v["password"].encode()
                 if not pw:
@@ -502,8 +824,13 @@ class Actions:
                 pwlock.check_password(pw)
             elif v["password"] or v["again"]:
                 raise ValueError("a password is typed only with 'one I type'; clear it or change the choice")
-            return name, v["variant"], pw, self._recovery(v["recovery"]), self._check_funding(v)
-        name, variant, pw, rb, funding = self._ask("New password-locked output", [
+            rb, who, rpk = self._recovery_values(v)
+            spec = {"type": "pwlock", "name": name, "variant": v["variant"], "pw": pw, "rb": rb, "rec_who": who,
+                    "rec_pk": rpk, "funding": self._check_funding(v) if funding else None}
+            if extra_check:
+                spec.update(extra_check(v))
+            return spec
+        return self._ask(title, [
             Field("name", "Name", hint="e.g. bounty1"),
             Field("variant", "Spending needs", "sig", "choice",
                   [("sig", "the password AND the owner's SHRINCS signature"),
@@ -512,27 +839,42 @@ class Actions:
                   [("random", "32 random bytes, kept in the keystore"), ("typed", "one I type below")]),
             Field("password", "Password (typed)", kind="secret", hint="kept nowhere: remember it"),
             Field("again", "Password again", kind="secret"),
-            Field("recovery", "Owner takes it back after", str(common.DEFAULT_RECOVERY_BLOCKS), "int",
-                  hint="blocks (leaf B, CSV): about 150 s each"),
-            *self._fund_fields(wallet),
+            *self._recovery_fields("pwlock"),
+            *extra_fields,
+            *(self._fund_fields(wallet) if funding else []),
         ], check, intro=["A P2MR output whose leaf A opens with a password (SHA-256 preimage); leaf B lets the",
-                         "owner (a new SHRINCS key) take an unclaimed coin back after the delay."])
+                         "recovery signer take an unclaimed coin back after the delay."])
+
+    def pwlock_lines(self, spec):
+        name, pw = spec["name"], spec["pw"]
         lines = [f"lock {name}: P2MR, two leaves",
-                 "  A: OP_SHA256 <SHA256(pw)> OP_EQUAL" + ("VERIFY <owner> OP_CHECKSIG" if variant == "sig" else ""),
-                 f"  B: {rb} OP_CSV OP_DROP <owner> OP_CHECKSIG",
+                 "  A: OP_SHA256 <SHA256(pw)> OP_EQUAL" + ("VERIFY <owner> OP_CHECKSIG" if spec["variant"] == "sig" else ""),
+                 self._recovery_line(spec, "owner"),
                  f"owner key: new SHRINCS key {name}-owner",
                  ("password: 32 random bytes, stored in the keystore (back it up)" if pw is None else
                   f"password: {len(pw)} bytes typed, stored nowhere")]
+        if spec["rec_who"] == "external":
+            lines.append("!! leaf B belongs to an outside key: this wallet cannot recover the coin")
         if pw is not None and len(pw) < pwlock.MIN_SAFE_PASSWORD:
             lines.append(f"!! a {len(pw)}-byte password can be guessed offline against the address, forever")
-        if variant == "bare":
+        if spec["variant"] == "bare":
             lines.append("!! " + pwlock.FRONT_RUN_WARNING)
+        return lines
+
+    def pwlock_make(self, spec):
+        self.io.progress(f"generating {spec['name']}'s SHRINCS key(s)…")
+        return pwlock.new(self.ctx, spec["name"], spec["variant"], spec["pw"], random=spec["pw"] is None,
+                          recovery_blocks=spec["rb"], recovery=spec["rec_who"], recovery_pubkey=spec["rec_pk"])
+
+    def new_pwlock(self, wallet=None):
+        spec = self.pwlock_spec(wallet)
+        funding = spec["funding"]
+        lines = self.pwlock_lines(spec)
         lines.append(f"then: fund it with {funding[1]:,} sats from P2MR wallet ({funding[0].cfg.p2mr_wallet}); "
                      "you see the transaction before it is signed" if funding else "then: no funding now")
         self._confirm("Create this password lock?", lines)
-        self.io.progress("generating the owner's SHRINCS key…")
-        res = pwlock.new(self.ctx, name, variant, pw, random=pw is None, recovery_blocks=rb)
-        return self._created(res, common.Lock.load(self.ctx.cfg, name), funding)
+        res = self.pwlock_make(spec)
+        return self._created(res, common.Lock.load(self.ctx.cfg, spec["name"]), funding)
 
     def pwlock_spend(self, name, wallet=None):
         lock = pwlock._load(self.ctx, name)
@@ -572,23 +914,29 @@ class Actions:
 
     def pwlock_recover(self, name, wallet=None):
         lock = pwlock._load(self.ctx, name)
+        common.recovery_signer(lock, "owner")  # an outside recovery key: say so before asking anything
         rb = lock.data["recovery_blocks"]
         utxo = common.find_utxo(self.ctx, lock, min_confirmations=rb)
         common.recovery_check(lock, utxo)
         sctx, to, label, rate = self._ask(f"Owner recovery of {lock.name} (leaf B)", self._dest_fields(wallet),
                                           self._dest_check, intro=[self._coin_line(utxo),
                                                                    f"leaf B: {lock.data['leaves']['B']['role']}"])
+        signer = common.recovery_signer(lock, "owner")
         self._confirm("Take the coin back?", [f"spend {self._coin_line(utxo)} through leaf B (no password)",
-                                              f"send {label}", f"signed by owner key {lock.key_id('owner')}"])
+                                              f"send {label}", f"signed by key {signer}"])
         self.io.progress("signing with SHRINCS and broadcasting…")
         return pwlock.recover(sctx, lock.name, to=to, fee_rate=rate)
 
     # ---------------------------------------------------------------- multisig locks
-    def new_multisig(self, wallet=None):
+    def multisig_spec(self, wallet=None, funding=True, title="New multisig output", extra_fields=(),
+                      extra_check=None, taken=()):
+        """Ask for a multisig lock (nothing is made yet): a spec for multisig_lines / multisig_make."""
         ks = self.ctx.keystore
 
         def check(v):
             name = self._lock_name(v["name"])
+            if name in taken:
+                raise ValueError(f"{name} is already an output of this PSBT")
             local = self._int(v["local"] or "0", "new co-signer keys", 0)
             ext = [a for a in v["external"].replace(",", " ").split() if a]
             parsed = [multisig.parse_pubkey(a)[1] for a in ext]
@@ -601,11 +949,18 @@ class Actions:
             if k > n:
                 raise ValueError(f"threshold: at most the {n} co-signer(s)")
             ids = [f"{name}-cosigner{i + 1}" for i in range(local)]
-            taken = [i for i in ids + [f"{name}-holder"] if ks.has(i)]
-            if taken:
-                raise ValueError(f"the keystore already holds {', '.join(taken)}")
-            return name, k, ids, ext, v["kind"] == "hybrid", self._recovery(v["recovery"]), self._check_funding(v)
-        name, k, ids, ext, hybrid, rb, funding = self._ask("New multisig output", [
+            taken_ids = [i for i in ids + [f"{name}-holder", f"{name}-recovery"] if ks.has(i)]
+            if taken_ids:
+                raise ValueError(f"the keystore already holds {', '.join(taken_ids)}")
+            rb, who, rpk = self._recovery_values(v)
+            if rpk is not None and rpk in parsed:
+                raise ValueError("the outside recovery key is also a co-signer")
+            spec = {"type": "multisig", "name": name, "k": k, "ids": ids, "ext": ext, "hybrid": v["kind"] == "hybrid",
+                    "rb": rb, "rec_who": who, "rec_pk": rpk, "funding": self._check_funding(v) if funding else None}
+            if extra_check:
+                spec.update(extra_check(v))
+            return spec
+        return self._ask(title, [
             Field("name", "Name", hint="e.g. treasury"),
             Field("threshold", "Co-signatures needed (k)", "2", "int"),
             Field("local", "New co-signer keys made here", "3", "int",
@@ -615,31 +970,46 @@ class Actions:
             Field("kind", "Key type (new keys)", "shrincs", "choice",
                   [("shrincs", "SHRINCS (type 0x01, hash-based only)"),
                    ("hybrid", "hybrid (type 0x07: SHRINCS + P-521 + secp256k1)")]),
-            Field("recovery", "Co-signers alone after", str(common.DEFAULT_RECOVERY_BLOCKS), "int",
-                  hint="blocks (leaf B, CSV): about 150 s each"),
-            *self._fund_fields(wallet),
+            *self._recovery_fields("multisig"),
+            *extra_fields,
+            *(self._fund_fields(wallet) if funding else []),
         ], check, intro=["A P2MR output: leaf A needs the holder (a new key here) AND k of n co-signers;",
-                         "leaf B lets k co-signers spend without the holder after the delay. Every key is SHRINCS."])
+                         "leaf B is the recovery path after the delay. Every key is SHRINCS (or hybrid)."])
+
+    def multisig_lines(self, spec):
+        ids, ext, k = spec["ids"], spec["ext"], spec["k"]
         n = len(ids) + len(ext)
-        lines = [f"lock {name}: holder + {k} of {n} co-signers; recovery: {k} of {n} after {rb} blocks",
+        lines = [f"lock {spec['name']}: holder + {k} of {n} co-signers",
                  "  A: <holder> CHECKSIGVERIFY <c1> CHECKSIG <c2> CHECKSIGADD … <k> NUMEQUAL",
-                 f"  B: {rb} CSV DROP <c1> CHECKSIG … <k> NUMEQUAL",
-                 f"holder key: new {'hybrid' if hybrid else 'SHRINCS'} key {name}-holder"]
+                 self._recovery_line(spec, "holder"),
+                 f"holder key: new {'hybrid' if spec['hybrid'] else 'SHRINCS'} key {spec['name']}-holder"]
         lines += [f"co-signer {i + 1}: new key {kid} (this keystore)" for i, kid in enumerate(ids)]
         lines += [f"co-signer {len(ids) + i + 1}: {a if len(a) < 48 else a[:44] + '…'}" for i, a in enumerate(ext)]
         if ids:
             lines.append("note: co-signer keys made here sit beside the holder key; a co-signer elsewhere "
                          "runs stx multisig keygen and gives you its .pub.json")
+        if spec["rec_who"] == "external":
+            lines.append("!! leaf B belongs to an outside key: this wallet cannot recover the coin")
+        return lines
+
+    def multisig_make(self, spec):
+        pubs = []
+        for kid in spec["ids"]:
+            self.io.progress(f"generating co-signer key {kid}…")
+            pubs.append(multisig.keygen(self.ctx, kid, hybrid=spec["hybrid"])["public_file"])
+        self.io.progress("generating the holder key…")
+        return multisig.new(self.ctx, spec["name"], pubs + spec["ext"], spec["k"], recovery_blocks=spec["rb"],
+                            holder_hybrid=spec["hybrid"], recovery=spec["rec_who"], recovery_pubkey=spec["rec_pk"])
+
+    def new_multisig(self, wallet=None):
+        spec = self.multisig_spec(wallet)
+        funding = spec["funding"]
+        lines = self.multisig_lines(spec)
         lines.append(f"then: fund it with {funding[1]:,} sats from P2MR wallet ({funding[0].cfg.p2mr_wallet}); "
                      "you see the transaction before it is signed" if funding else "then: no funding now")
         self._confirm("Create this multisig lock?", lines)
-        pubs = []
-        for kid in ids:
-            self.io.progress(f"generating co-signer key {kid}…")
-            pubs.append(multisig.keygen(self.ctx, kid, hybrid=hybrid)["public_file"])
-        self.io.progress("generating the holder key…")
-        res = multisig.new(self.ctx, name, pubs + ext, k, recovery_blocks=rb, holder_hybrid=hybrid)
-        return self._created(res, common.Lock.load(self.ctx.cfg, name), funding)
+        res = self.multisig_make(spec)
+        return self._created(res, common.Lock.load(self.ctx.cfg, spec["name"]), funding)
 
     def _local_cosigners(self, lock):
         """[(index, key_id)] of the lock's co-signers whose key is in this keystore."""
@@ -684,11 +1054,17 @@ class Actions:
                 deep = common.find_utxo(self.ctx, lock, min_confirmations=rb)
                 common.recovery_check(lock, deep)
             return (v["leaf"],) + self._dest_check(v)
+        single = multisig.single_key_recovery(lock)
+        b_label = (f"B: {lock.data['leaves']['B']['role']}" if single else
+                   f"B: recovery, {k} of {n} co-signers alone (after {lock.data['recovery_blocks']} blocks)")
         leaf, sctx, to, label, rate = self._ask(f"Spend multisig lock {lock.name}", [
-            Field("leaf", "Path", "A", "choice",
-                  [("A", f"A: holder + {k} of {n} co-signers"),
-                   ("B", f"B: recovery, {k} of {n} co-signers alone (after {lock.data['recovery_blocks']} blocks)")]),
+            Field("leaf", "Path", "A", "choice", [("A", f"A: holder + {k} of {n} co-signers"), ("B", b_label)]),
             *self._dest_fields(wallet)], check, intro=[self._coin_line(utxo)])
+        if leaf == "B" and single:
+            signer = common.recovery_signer(lock, "holder")
+            self._confirm("Recover the coin through leaf B?", [f"send {label}", f"signed by key {signer}"])
+            self.io.progress("signing with SHRINCS and broadcasting…")
+            return multisig.recover(sctx, lock.name, to=to, fee_rate=rate)
         self.io.progress("writing the signing request…")
         prep = multisig.prepare(sctx, lock.name, to=to, fee_rate=rate, recovery=leaf == "B")
         return self._multisig_continue(lock, prep["request"], [f"send {label}"])

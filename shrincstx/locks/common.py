@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut
-from test_framework.script import CScript
+from test_framework.script import OP_CHECKSIG, OP_CHECKSEQUENCEVERIFY, OP_DROP, CScript
 
 from .. import p2mr
 from ..esplora import Esplora, EsploraError
@@ -45,7 +45,8 @@ class Ctx:
     def __post_init__(self):
         self.node = self.node or Node(self.cfg)
         self.esplora = self.esplora or Esplora(self.cfg)
-        self.keystore = self.keystore or Keystore(self.cfg.keystore)
+        self.keystore = self.keystore or Keystore(self.cfg.keystore,
+                                                  require_encrypted=getattr(self.cfg, "app", False))
 
     def keystore_at(self, path):
         """A different keystore file, e.g. one per co-signer when simulating separate parties."""
@@ -217,12 +218,8 @@ def find_utxo(ctx, lock, outpoint=None, min_confirmations=0):
             raise LockError(f"{outpoint} does not pay to {lock.address}")
         return Utxo(txid, int(vout), _sats(out["value"]), lock.spk, int(out.get("confirmations", 0)))
 
-    candidates = []
-    try:
-        for u in ctx.esplora.utxos(lock.address):
-            candidates.append((u["txid"], u["vout"]))
-    except EsploraError:
-        pass
+    from ..chain import outpoints
+    candidates = outpoints(ctx, lock.address, lock.spk)
     for f in lock.data["fundings"]:
         candidates.append((f["txid"], f["vout"]))
     best = deepest = None
@@ -467,7 +464,7 @@ def record_outputs(ctx, tx, *locks):
     for i, o in enumerate(tx.vout):
         lk = targets.get(bytes(o.scriptPubKey))
         if lk is not None:
-            lk.record_funding(tx.txid_hex, i, o.nValue, "change")
+            lk.record_funding(tx.txid_hex, i, o.nValue, "change" if lk.type in WALLET_TYPES else f"funded by {tx.txid_hex[:16]}…")
 
 
 def sig_note(lock, leaf_name, utxo):
@@ -532,13 +529,24 @@ def recovery_check(lock, utxo):
 # ---------------------------------------------------------------------------
 def status(ctx, lock):
     utxos = []
-    try:
-        for u in ctx.esplora.utxos(lock.address):
-            conf = u["status"].get("block_height")
-            utxos.append(f"{u['txid']}:{u['vout']} {u['value']} sats "
-                         f"({'confirmed at ' + str(conf) if conf else 'unconfirmed'})")
-    except EsploraError as e:
-        utxos.append(f"(explorer unavailable: {e})")
+    if getattr(ctx.cfg, "use_explorer", True):
+        try:
+            for u in ctx.esplora.utxos(lock.address):
+                conf = u["status"].get("block_height")
+                utxos.append(f"{u['txid']}:{u['vout']} {u['value']} sats "
+                             f"({'confirmed at ' + str(conf) if conf else 'unconfirmed'})")
+        except EsploraError as e:
+            utxos.append(f"(explorer unavailable: {e})")
+    else:
+        from ..chain import outpoints
+        cands = outpoints(ctx, lock.address, lock.spk) + [(f["txid"], f["vout"]) for f in lock.data["fundings"]
+                                                         if f["vout"] is not None]
+        for txid, vout in dict.fromkeys(cands):
+            out = ctx.node.gettxout(txid, vout)
+            if out and bytes.fromhex(out["scriptPubKey"]["hex"]) == lock.spk:
+                n = int(out.get("confirmations", 0))
+                utxos.append(f"{txid}:{vout} {_sats(out['value'])} sats "
+                             f"({str(n) + ' confirmation(s)' if n else 'unconfirmed'})")
     return {
         "title": f"lock {lock.name}",
         "type": lock.type,
@@ -553,6 +561,29 @@ def status(ctx, lock):
     }
 
 
+def parse_delay(text):
+    """A recovery delay in blocks: "576", "576 blocks", "12h", "4d", "2w" (150-second blocks, rounded up)."""
+    t = str(text).strip().lower().replace(" ", "").replace("blocks", "").replace("block", "")
+    if not t:
+        raise LockError("give a delay: blocks (576), hours (12h), days (4d) or weeks (2w)")
+    unit = {"h": 3600, "d": 86400, "w": 7 * 86400}.get(t[-1])
+    try:
+        n = float(t[:-1]) if unit else int(t)
+    except ValueError:
+        raise LockError(f"delay {text!r}: blocks (576), hours (12h), days (4d) or weeks (2w)") from None
+    blocks = int(-(-n * unit // BLOCK_SECONDS)) if unit else n
+    if not 1 <= blocks <= MAX_CSV_BLOCKS:
+        raise LockError(f"delay {text!r} is {blocks} blocks; it must be 1..{MAX_CSV_BLOCKS} "
+                        f"(about {MAX_CSV_BLOCKS * BLOCK_SECONDS // 86400} days)")
+    return blocks
+
+
+def describe_delay(blocks):
+    secs = blocks * BLOCK_SECONDS
+    approx = f"{secs / 86400:.1f} days" if secs >= 86400 else f"{secs / 3600:.1f} hours"
+    return f"{blocks} blocks (about {approx})"
+
+
 def recovery_leaf(csv_blocks, key_check_ops):
     """Leaf B: `<csv> OP_CHECKSEQUENCEVERIFY OP_DROP`, then the given key-check ops (a list for CScript)."""
     from test_framework.script import OP_CHECKSEQUENCEVERIFY, OP_DROP
@@ -561,14 +592,73 @@ def recovery_leaf(csv_blocks, key_check_ops):
     return CScript([csv_blocks, OP_CHECKSEQUENCEVERIFY, OP_DROP, *key_check_ops])
 
 
+def parse_single_recovery(script):
+    """(csv blocks, key) of a leaf `<csv> OP_CHECKSEQUENCEVERIFY OP_DROP <key> OP_CHECKSIG`, else None."""
+    try:
+        items = [(op, data) for op, data, _ in CScript(bytes(script)).raw_iter()]
+    except Exception:  # noqa: BLE001
+        return None
+    if len(items) != 5 or items[1][0] != OP_CHECKSEQUENCEVERIFY or items[2][0] != OP_DROP \
+            or items[3][1] is None or items[4][0] != OP_CHECKSIG:
+        return None
+    op, data = items[0]
+    if data is not None:
+        csv = int.from_bytes(data, "little") if data and len(data) <= 3 and not data[-1] & 0x80 else None
+    else:
+        csv = op - 0x50 if 0x51 <= op <= 0x60 else None
+    return (csv, bytes(items[3][1])) if csv else None
+
+
+# Who can spend a lock's leaf B (the recovery leaf) after the delay.
+RECOVERY_CHOICES = {
+    "owner": "the owner key (the lock's own key)",
+    "key": "a separate new recovery key in this keystore",
+    "external": "an outside key (its holder recovers; this wallet cannot)",
+    "holder": "the holder key alone",
+    "cosigners": "k-of-n co-signers, without the holder",
+}
+
+
+def recovery_key(ks, lock_name, who, *, own_pk, pubkey=None, kind="shrincs"):
+    """(leaf B public key, keys-record or None) for a single-key recovery leaf.
+    who: "owner"/"holder" (own_pk), "key" (new keystore key <lock>-recovery), "external" (pubkey bytes)."""
+    if who in ("owner", "holder"):
+        return own_pk, None
+    if who == "key":
+        kid = f"{lock_name}-recovery"
+        if ks.has(kid):
+            raise LockError(f"key {kid!r} already exists")
+        pk = ensure_key(ks, kid, kind)
+        return pk, key_record(ks, kid)
+    if who == "external":
+        from ..keystore import kind_of_pubkey
+        if not pubkey or kind_of_pubkey(pubkey) is None:
+            raise LockError("an outside recovery key: a typed SHRINCS (49 B) or hybrid (147 B) public key")
+        return bytes(pubkey), {"id": None, "pubkey": bytes(pubkey).hex(), "external": True}
+    raise LockError(f"unknown recovery choice {who!r}")
+
+
+def recovery_signer(lock, default_role):
+    """Key id that signs a single-key leaf B: the lock's "recovery" key, else `default_role`'s key.
+    Raises if leaf B belongs to an outside key."""
+    rec = lock.data["keys"].get("recovery")
+    if rec is None:
+        return lock.key_id(default_role)
+    if rec.get("external") or not rec.get("id"):
+        raise LockError(f"{lock.name}'s recovery leaf belongs to an outside key "
+                        f"({rec['pubkey'][2:18]}…): its holder spends it, not this wallet")
+    return rec["id"]
+
+
 def key_record(ks, key_id):
     return {"id": key_id, "pubkey": ks.pubkey(key_id).hex()}
 
 
-def ensure_key(ks, key_id, kind="shrincs"):
-    """Use an existing keystore key, or make it (kind "shrincs" = type 0x01, "hybrid" = type 0x07)."""
+def ensure_key(ks, key_id, kind="shrincs", path=None):
+    """Use an existing keystore key, or make it (kind "shrincs" = type 0x01, "hybrid" = type 0x07).
+    path: derive it from the keystore's recovery phrase (only the default wallet's keys; see seed.py)."""
     if not ks.has(key_id):
-        ks.new_key(key_id, kind=kind)
+        ks.new_key(key_id, kind=kind, path=path)
     return ks.pubkey(key_id)
 
 

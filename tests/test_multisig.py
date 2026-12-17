@@ -198,7 +198,7 @@ class TestNew(MultisigBase):
     def test_lock_layout(self):
         d = self.lock.data
         self.assertEqual(d["type"], "multisig")
-        self.assertEqual(d["params"], {"threshold": 2, "cosigners": [c.hex() for c in self.cos]})
+        self.assertEqual(d["params"], {"threshold": 2, "cosigners": [c.hex() for c in self.cos], "recovery": "cosigners"})
         self.assertEqual(d["keys"]["cosigner1"]["id"], "alice")
         self.assertIsNone(d["keys"]["cosigner2"]["id"])  # given as hex
         self.assertEqual(d["keys"]["holder"]["id"], "vault-holder")

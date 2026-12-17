@@ -27,3 +27,7 @@ __pycache__/
 
 # PSBTs made by stx psbt / the dashboard (public data, but local working files)
 /psbts/
+
+# release builds (scripts/build_release.sh)
+/dist/
+/build/

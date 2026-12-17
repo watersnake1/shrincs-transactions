@@ -500,7 +500,7 @@ def broadcast(ctx, ps):
                 recorded.add(lk.path)
                 lk.record_spend({"txid": tx.txid_hex, "leaf": "A", "outpoint": "psbt", "broadcast": True,
                                  "at": common.now(), "fee": d["fee"], "signatures": []})
-        common.record_outputs(ctx, tx)
+        common.record_outputs(ctx, tx, *common.all_locks(ctx.cfg))  # wallets' change, and every lock it funds
     res = {
         "title": "broadcast the PSBT's transaction" if done else "checked the PSBT's transaction (dry run)",
         "txid": tx.txid_hex,

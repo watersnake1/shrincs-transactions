@@ -42,6 +42,10 @@ def init(ctx, hybrid=False, recovery_blocks=None, fee_rate=1.0):
     """Create/load bitcoind's wallet, create the P2MR wallet, and sweep any classical coins into it."""
     from . import pqwallet
     from .locks import common
+    if ctx.cfg.app:  # the installed app has no bitcoind wallet: coins go straight to P2MR
+        lock, made = pqwallet.init(ctx, hybrid=hybrid, recovery_blocks=recovery_blocks or common.DEFAULT_RECOVERY_BLOCKS)
+        return {"title": "P2MR wallet ready", "p2mr_wallet": f"{lock.address} ({'new' if made else 'existing'})",
+                "links": {"p2mr_wallet": ctx.cfg.address_url(lock.address)}}
     node_res = node_init(ctx)
     lock, made = pqwallet.init(ctx, hybrid=hybrid, recovery_blocks=recovery_blocks or common.DEFAULT_RECOVERY_BLOCKS)
     sweep = pqwallet.sweep_node_wallet(ctx, fee_rate)

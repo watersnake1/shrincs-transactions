@@ -7,7 +7,7 @@ import sys
 from . import config, faucet, post, pqwallet, psbt, report, wallet
 from .esplora import EsploraError
 from .faucet import FaucetError
-from .keystore import KeystoreError
+from .keystore import Keystore, KeystoreError
 from .locks import common
 from .locks.common import Ctx, Lock, LockError, status
 from .node import NodeError
@@ -52,6 +52,86 @@ def _cmd_key(ctx, a):
                 is not None else "exhausted (stateless only)", "signatures_made": len(e["used"])}
     rows = {k: f"next counter {ks.next_counter(k)}" for k in ks.ids()}
     return {"title": f"keys in {ks.path}", "keys": rows or "none"}
+
+
+_PASSWORD = None
+
+
+def password_hook():
+    """The keystore password: from the file descriptor in SHRINCSNET_PASSWORD_FD (read once), else typed."""
+    global _PASSWORD
+    if _PASSWORD is not None:
+        return _PASSWORD
+    fd = os.environ.get("SHRINCSNET_PASSWORD_FD")
+    if fd:
+        with os.fdopen(int(fd), closefd=False) as f:
+            _PASSWORD = f.readline().rstrip("\n")
+        return _PASSWORD
+    if not sys.stdin.isatty():
+        return None
+    import getpass
+    return getpass.getpass("keystore password: ")
+
+
+def _new_password():
+    import getpass
+    fd = os.environ.get("SHRINCSNET_PASSWORD_FD")
+    if fd:
+        return password_hook()
+    while True:
+        pw = getpass.getpass("new keystore password (10+ characters): ")
+        if len(pw) < 10:
+            print("too short", file=sys.stderr)
+            continue
+        if getpass.getpass("again: ") == pw:
+            return pw
+        print("the two entries differ", file=sys.stderr)
+
+
+def _cmd_keystore(ctx, a):
+    from . import restore, seed
+    ks, c = ctx.keystore, a.keystore_cmd
+    if c == "status":
+        if not ks.exists():
+            return {"title": "no keystore yet", "path": ks.path,
+                    "next": ["shrincs-wallet (setup wizard) or: keystore create"]}
+        return {"title": "keystore", "path": ks.path,
+                "encrypted": "yes (scrypt + AES-256-GCM)" if ks.encrypted else "NO: keystore encrypt",
+                "recovery_phrase": "yes" if ks.has_master() else "no (keys are random: back up the file)",
+                "keys": len(ks.ids())}
+    if c == "encrypt":
+        n = ks.encrypt(_new_password())
+        return {"title": "keystore encrypted", "path": ks.path, "keys": n,
+                "note": "every counter was kept; the old plaintext file was replaced"}
+    if c == "change-password":
+        import getpass
+        ks.change_password(password_hook() or getpass.getpass("current password: "), _new_password())
+        return {"title": "password changed", "path": ks.path}
+    if c == "words":
+        m = ks.mnemonic()
+        if not m:
+            return {"title": "this keystore has no recovery phrase"}
+        return {"title": "recovery phrase: write it down, never type it into a website",
+                "words": m[0], "passphrase": "(set)" if m[1] else "(none)"}
+    if c == "create":
+        if ks.exists() and ks.ids():
+            raise KeystoreError(f"{ks.path} already holds keys")
+        if a.restore:
+            words = seed.check(input("recovery phrase (24 words): "))
+        else:
+            words = seed.new_mnemonic()
+            print("recovery phrase, write it down now:\n\n  " + words + "\n", file=sys.stderr)
+        new = Keystore.create(ks.path, _new_password(), mnemonic=words, passphrase=a.passphrase or "")
+        ctx.keystore = new
+        rb = a.recovery_blocks or common.DEFAULT_RECOVERY_BLOCKS
+        if a.restore:
+            return restore.restore(ctx, recovery_blocks=sorted({rb, common.DEFAULT_RECOVERY_BLOCKS}),
+                                   new_kind="hybrid" if a.hybrid else "shrincs", new_recovery_blocks=rb,
+                                   progress=lambda t: print(t, file=sys.stderr))
+        lock, _ = pqwallet.init(ctx, hybrid=a.hybrid, recovery_blocks=rb)
+        return {"title": "encrypted keystore and P2MR wallet created", "keystore": new.path,
+                "wallet": lock.address, "links": {"wallet": ctx.cfg.address_url(lock.address)}}
+    raise ValueError(c)
 
 
 def _all_locks(ctx):
@@ -164,6 +244,19 @@ def build_parser():
     ksub.add_parser("list")
     k.set_defaults(func=_cmd_key)
 
+    kst = sub.add_parser("keystore", help="the encrypted keystore: status, encrypt, password, recovery phrase")
+    kstsub = kst.add_subparsers(dest="keystore_cmd", required=True)
+    kstsub.add_parser("status", help="encrypted? recovery phrase? how many keys")
+    kstsub.add_parser("encrypt", help="encrypt a plaintext keystore (counters are kept)")
+    kstsub.add_parser("change-password")
+    kstsub.add_parser("words", help="show the recovery phrase")
+    kc = kstsub.add_parser("create", help="a new encrypted keystore with a recovery phrase, and the P2MR wallet")
+    kc.add_argument("--restore", action="store_true", help="restore from an existing 24-word phrase")
+    kc.add_argument("--passphrase", help="optional BIP39 passphrase (a 25th word)")
+    kc.add_argument("--hybrid", action="store_true", help="hybrid wallet keys (type 0x07)")
+    kc.add_argument("--recovery-blocks", type=int, help=f"leaf B delay (default {common.DEFAULT_RECOVERY_BLOCKS})")
+    kst.set_defaults(func=_cmd_keystore)
+
     fu = sub.add_parser("fund", help="pay to a lock's address from the P2MR wallet (change stays in P2MR)")
     fu.add_argument("lock")
     fu.add_argument("--sats", type=int, required=True)
@@ -200,13 +293,14 @@ def build_parser():
 def main(argv=None):
     args = build_parser().parse_args(argv)
     cfg = config.load()
+    Keystore.password_hook = password_hook
     if args.p2mr_wallet:
         cfg.p2mr_wallet = args.p2mr_wallet
     ctx = Ctx(cfg, as_json=args.json, dry_run=args.dry_run, stateless=args.stateless,
               broadcast_via=args.broadcast_via or cfg.broadcast)
     try:
         result = args.func(ctx, args)
-    except (LockError, NodeError, EsploraError, FaucetError, KeystoreError, ValueError) as e:
+    except (LockError, NodeError, EsploraError, FaucetError, KeystoreError, ValueError, EOFError) as e:
         if getattr(e, "result", None):  # e.g. a verify report listing which checks failed
             report.emit(e.result, ctx.as_json)
         print(f"error: {e}", file=sys.stderr)

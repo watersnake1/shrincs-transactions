@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import json
 import os
+import time
 
 from test_framework import key as secp256k1
 from test_framework.crypto import p521, shrincs
@@ -96,55 +97,288 @@ def atomic_write_json(path, obj, mode=0o600):
     _fsync_dir(path)
 
 
+SECRET_FIELDS = ("seed", "p521_seckey", "secp256k1_seckey")
+SCRYPT_N = 2 ** 17  # 128 MiB of memory, about half a second: the password is the only thing between a stolen file and the keys
+
+
+class KeystoreLocked(KeystoreError):
+    """The keystore is encrypted and no password was given."""
+
+
+class BadPassword(KeystoreError):
+    pass
+
+
+# Unlocked data keys, shared by every Keystore object of the same file: {realpath: {"dek", "at"}}.
+_UNLOCKED = {}
+
+
+def _aead(key):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    return AESGCM(key)
+
+
+def _seal(key, plaintext, aad):
+    nonce = os.urandom(12)
+    return (nonce + _aead(key).encrypt(nonce, plaintext, aad)).hex()
+
+
+def _open(key, blob_hex, aad, what):
+    from cryptography.exceptions import InvalidTag
+    b = bytes.fromhex(blob_hex)
+    try:
+        return _aead(key).decrypt(b[:12], b[12:], aad)
+    except InvalidTag:
+        raise KeystoreError(f"{what}: decryption failed (the file was changed or entries were swapped)") from None
+
+
+def _kek(password, kdf):
+    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(kdf["salt"]), n=kdf["n"], r=kdf["r"], p=kdf["p"],
+                          maxmem=256 * 1024 * 1024, dklen=32)
+
+
+def _key_aad(key_id, e):
+    return f"shrincstx/key/{key_id}/{e['pubkey']}".encode()
+
+
+AAD_DEK, AAD_MASTER, AAD_MNEMONIC = b"shrincstx/dek", b"shrincstx/master", b"shrincstx/mnemonic"
+
+
 class Keystore:
-    def __init__(self, path):
+    """SHRINCS keys and their counters in one JSON file.
+
+    Version 1 keeps the secrets in plaintext (a repository checkout). Version 2 encrypts them: a random
+    data key, wrapped with AES-256-GCM under scrypt(password), seals each key's secret fields (its seed,
+    and a hybrid key's P-521 and secp256k1 keys) bound to the key id and public key, every other secret,
+    and the recovery phrase. Public keys and counters stay readable, so reserving a counter before a
+    signature is the same small fsynced write either way; signing needs the unlocked data key.
+
+    password_hook: called (no arguments) when a secret is needed and the file is locked; returns the
+    password, or None to give up. idle_seconds: forget the data key after that long without use."""
+
+    password_hook = None
+    idle_seconds = None
+
+    def __init__(self, path, require_encrypted=False):
         self.path = path
+        self.require_encrypted = require_encrypted
         self._sk_cache = {}
 
     # --- file handling ---
     @contextlib.contextmanager
-    def _locked(self):
+    def _locked(self, read=True):
         os.makedirs(os.path.dirname(os.path.abspath(self.path)), mode=0o700, exist_ok=True)
         with open(f"{self.path}.lock", "a") as lockf:
             fcntl.flock(lockf, fcntl.LOCK_EX)
             try:
-                yield self._read()
+                yield self._read() if read else None
             finally:
                 fcntl.flock(lockf, fcntl.LOCK_UN)
 
+    def exists(self):
+        return os.path.exists(self.path)
+
     def _read(self):
         if not os.path.exists(self.path):
+            if self.require_encrypted:
+                raise KeystoreError(f"no keystore at {self.path}: run the setup wizard (shrincs-wallet)")
             return {"format": "shrincstx-keystore", "version": 1, "keys": {}, "secrets": {}}
         with open(self.path) as f:
-            return json.load(f)
+            data = json.load(f)
+        if self.require_encrypted and not data.get("crypto"):
+            raise KeystoreError(f"{self.path} is not encrypted: shrincs-wallet cli keystore encrypt")
+        return data
 
     def _write(self, data):
         atomic_write_json(self.path, data)
 
-    # --- keys ---
-    def new_key(self, key_id, structure=DEFAULT_STRUCTURE, seed=None, kind=KIND_SHRINCS):
-        """Create a key from fresh randomness; returns the typed public key as pushed in a 0xc2 leaf.
+    # --- encryption ---
+    @property
+    def encrypted(self):
+        return os.path.exists(self.path) and bool(self._read().get("crypto"))
 
-        kind "shrincs": key type 0x01 (49 B). kind "hybrid": key type 0x07 (147 B), adding a P-521
-        and a secp256k1 key whose signatures must verify too."""
+    def _rp(self):
+        return os.path.realpath(self.path)
+
+    @property
+    def is_locked(self):
+        if not self.encrypted:
+            return False
+        u = _UNLOCKED.get(self._rp())
+        if u and self.idle_seconds and time.monotonic() - u["at"] > self.idle_seconds:
+            self.lock()
+            return True
+        return u is None
+
+    def unlock(self, password):
+        data = self._read()
+        c = data.get("crypto")
+        if not c:
+            return
+        try:
+            dek = _open(_kek(password, c["kdf"]), c["wrapped_dek"], AAD_DEK, "data key")
+        except KeystoreError:
+            raise BadPassword("wrong password") from None
+        _UNLOCKED[self._rp()] = {"dek": dek, "at": time.monotonic()}
+
+    def lock(self):
+        _UNLOCKED.pop(self._rp(), None)
+        self._sk_cache.clear()
+        vars(self).pop("_derived_pk", None)
+
+    def check_password(self, password):
+        c = self._read().get("crypto")
+        if not c:
+            return True
+        try:
+            _open(_kek(password, c["kdf"]), c["wrapped_dek"], AAD_DEK, "data key")
+            return True
+        except KeystoreError:
+            return False
+
+    def _dek(self, data=None):
+        """The data key (None for a plaintext keystore), asking password_hook if the file is locked."""
+        data = data or self._read()
+        if not data.get("crypto"):
+            return None
+        for _ in range(3):
+            if not self.is_locked:
+                u = _UNLOCKED[self._rp()]
+                u["at"] = time.monotonic()
+                return u["dek"]
+            hook = vars(self).get("password_hook") or type(self).password_hook  # a plain function, not a method
+            pw = hook() if hook else None
+            if pw is None:
+                raise KeystoreLocked("the keystore is locked: unlock it with your password")
+            try:
+                self.unlock(pw)
+            except BadPassword:
+                continue
+        raise BadPassword("wrong password")
+
+    @staticmethod
+    def _new_crypto(password, scrypt_n):
+        dek = os.urandom(32)
+        kdf = {"name": "scrypt", "n": scrypt_n, "r": 8, "p": 1, "salt": os.urandom(16).hex()}
+        return dek, {"cipher": "aes-256-gcm", "kdf": kdf, "wrapped_dek": _seal(_kek(password, kdf), dek, AAD_DEK)}
+
+    @classmethod
+    def create(cls, path, password, *, mnemonic=None, passphrase="", scrypt_n=SCRYPT_N):
+        """A new encrypted keystore (version 2), unlocked; with a recovery phrase if given."""
+        from . import seed as seedmod
+        if os.path.exists(path) and Keystore(path)._read().get("keys"):
+            raise KeystoreError(f"{path} already holds keys")
+        dek, crypto = cls._new_crypto(password, scrypt_n)
+        data = {"format": "shrincstx-keystore", "version": 2, "crypto": crypto, "keys": {}, "secrets": {},
+                "created": _now()}
+        if mnemonic:
+            words = seedmod.check(mnemonic)
+            data["mnemonic"] = _seal(dek, json.dumps({"words": words, "passphrase": passphrase}).encode(), AAD_MNEMONIC)
+            data["master"] = _seal(dek, seedmod.master_seed(words, passphrase), AAD_MASTER)
+        ks = cls(path, require_encrypted=True)
+        with ks._locked(read=False):
+            ks._write(data)
+        _UNLOCKED[ks._rp()] = {"dek": dek, "at": time.monotonic()}
+        return ks
+
+    def encrypt(self, password, scrypt_n=SCRYPT_N):
+        """Turn a plaintext (version 1) keystore into an encrypted one, keeping every counter."""
+        with self._locked() as data:
+            if data.get("crypto"):
+                raise KeystoreError("the keystore is already encrypted")
+            dek, data["crypto"] = self._new_crypto(password, scrypt_n)
+            for kid, e in data["keys"].items():
+                sec = {f: e.pop(f) for f in SECRET_FIELDS if f in e}
+                e["enc"] = _seal(dek, json.dumps(sec).encode(), _key_aad(kid, e))
+            data["secrets"] = {n: _seal(dek, v.encode(), f"shrincstx/secret/{n}".encode())
+                               for n, v in data.get("secrets", {}).items()}
+            data["version"] = 2
+            self._write(data)
+        _UNLOCKED[self._rp()] = {"dek": dek, "at": time.monotonic()}
+        return len(data["keys"])
+
+    def change_password(self, old, new, scrypt_n=None):
+        with self._locked() as data:
+            c = data.get("crypto")
+            if not c:
+                raise KeystoreError("the keystore is not encrypted")
+            try:
+                dek = _open(_kek(old, c["kdf"]), c["wrapped_dek"], AAD_DEK, "data key")
+            except KeystoreError:
+                raise BadPassword("wrong password") from None
+            kdf = dict(c["kdf"], salt=os.urandom(16).hex(), n=scrypt_n or c["kdf"]["n"])
+            c["kdf"], c["wrapped_dek"] = kdf, _seal(_kek(new, kdf), dek, AAD_DEK)
+            self._write(data)
+
+    # --- recovery phrase ---
+    def has_master(self):
+        return bool(self._read().get("master"))
+
+    def _master(self, data=None):
+        data = data or self._read()
+        if not data.get("master"):
+            return None
+        return _open(self._dek(data), data["master"], AAD_MASTER, "recovery phrase seed")
+
+    def mnemonic(self):
+        """(words, passphrase) of the recovery phrase, or None."""
+        data = self._read()
+        if not data.get("mnemonic"):
+            return None
+        m = json.loads(_open(self._dek(data), data["mnemonic"], AAD_MNEMONIC, "recovery phrase"))
+        return m["words"], m.get("passphrase", "")
+
+    # --- secret fields of a key ---
+    def _secrets(self, key_id, e, data=None):
+        if "enc" in e:
+            return json.loads(_open(self._dek(data), e["enc"], _key_aad(key_id, e), f"key {key_id!r}"))
+        return {f: e[f] for f in SECRET_FIELDS if f in e}
+
+    def secret_field(self, key_id, name):
+        return self._secrets(key_id, self.entry(key_id)).get(name)
+
+    # --- keys ---
+    def new_key(self, key_id, structure=DEFAULT_STRUCTURE, seed=None, kind=KIND_SHRINCS, path=None, restored=False):
+        """Create a key; returns the typed public key as pushed in a 0xc2 leaf.
+
+        With `path` and a recovery phrase in the keystore, the key derives from the phrase (seed.derive);
+        otherwise it comes from fresh randomness. kind "shrincs": key type 0x01 (49 B). kind "hybrid":
+        key type 0x07 (147 B), adding a P-521 and a secp256k1 key whose signatures must verify too.
+        restored: the key existed before (re-derived from the phrase): its counters may have been used,
+        so it signs statelessly only."""
+        from . import seed as seedmod
         if kind not in KINDS:
             raise KeystoreError(f"unknown key kind {kind!r} (choose {', '.join(KINDS)})")
-        seed = seed or os.urandom(48)
+        data = self._read()
+        dek = self._dek(data)
+        master = self._master(data) if path and seed is None else None
+        if path and seed is None and master is None:
+            path = None  # no phrase (a legacy keystore): random, as before
+        rand = (lambda p, n: seedmod.derive(master, p, n)) if master else (lambda p, n: os.urandom(n))
+        seed = seed or rand(path, 48)
         sk, pk = self._keygen(seed, structure)
         entry = {
             "kind": kind,
-            "seed": seed.hex(),
             "structure": list(structure),
             "pubkey": pk.hex(),
-            "next_counter": 0,
+            "next_counter": max_counter(tuple(structure)) + 1 if restored else 0,
             "created": _now(),
             "used": [],
         }
+        if path:
+            entry["path"] = path
+        if restored:
+            entry["restored"] = True
+        secrets = {"seed": seed.hex()}
         if kind == KIND_HYBRID:
-            p521_sk, p521_pk = p521.generate_key(os.urandom(64))
-            secp_sk, secp_pk = generate_secp256k1_key(os.urandom(32))
-            entry.update({"p521_seckey": p521_sk.hex(), "p521_pubkey": p521_pk.hex(),
-                          "secp256k1_seckey": secp_sk.hex(), "secp256k1_pubkey": secp_pk.hex()})
+            p521_sk, p521_pk = p521.generate_key(rand(f"{path}/p521", 64))
+            secp_sk, secp_pk = generate_secp256k1_key(rand(f"{path}/secp256k1", 32))
+            entry.update({"p521_pubkey": p521_pk.hex(), "secp256k1_pubkey": secp_pk.hex()})
+            secrets.update({"p521_seckey": p521_sk.hex(), "secp256k1_seckey": secp_sk.hex()})
+        if dek is not None:
+            entry["enc"] = _seal(dek, json.dumps(secrets).encode(), _key_aad(key_id, entry))
+        else:
+            entry.update(secrets)
         with self._locked() as data:
             if key_id in data["keys"]:
                 raise KeystoreError(f"key {key_id!r} already exists")
@@ -152,6 +386,28 @@ class Keystore:
             self._write(data)
         self._sk_cache[key_id] = sk
         return _typed_pubkey(entry)
+
+    def derived_seed(self, path, size=48):
+        from . import seed as seedmod
+        master = self._master()
+        if master is None:
+            raise KeystoreError("this keystore has no recovery phrase")
+        return seedmod.derive(master, path, size)
+
+    def derived_pubkey(self, path, kind=KIND_SHRINCS, structure=DEFAULT_STRUCTURE):
+        """The typed public key a path would give, without storing anything (for restore scans)."""
+        from . import seed as seedmod
+        master = self._master()
+        if master is None:
+            raise KeystoreError("this keystore has no recovery phrase")
+        cache = vars(self).setdefault("_derived_pk", {})
+        if (path, structure) not in cache:
+            cache[(path, structure)] = self._keygen(seedmod.derive(master, path, 48), structure)[1]
+        e = {"kind": kind, "pubkey": cache[(path, structure)].hex()}
+        if kind == KIND_HYBRID:
+            e["p521_pubkey"] = p521.generate_key(seedmod.derive(master, f"{path}/p521", 64))[1].hex()
+            e["secp256k1_pubkey"] = generate_secp256k1_key(seedmod.derive(master, f"{path}/secp256k1", 32))[1].hex()
+        return _typed_pubkey(e)
 
     @staticmethod
     def _keygen(seed, structure):
@@ -207,9 +463,9 @@ class Keystore:
             return extra + STATELESS_SIG_SIZE + 1
         return extra + stateful_sig_size(ctr, tuple(self.entry(key_id)["structure"])) + 1
 
-    def _seckey(self, key_id, e):
+    def _seckey(self, key_id, e, secrets):
         if key_id not in self._sk_cache:
-            sk, pk = self._keygen(bytes.fromhex(e["seed"]), tuple(e["structure"]))
+            sk, pk = self._keygen(bytes.fromhex(secrets["seed"]), tuple(e["structure"]))
             if pk.hex() != e["pubkey"]:
                 raise KeystoreError(f"key {key_id!r}: seed does not match stored public key")
             self._sk_cache[key_id] = sk
@@ -223,11 +479,13 @@ class Keystore:
 
         expect_counter: the counter (or None for stateless) the caller planned for, e.g. to size the
         fee. If the key moved on meanwhile, CounterMoved is raised before anything is reserved."""
+        self._dek()  # unlock (may ask for the password) before taking the file lock
         with self._locked() as data:
             e = data["keys"].get(key_id)
             if e is None:
                 raise KeystoreError(f"no key {key_id!r} in {self.path}")
-            sk = self._seckey(key_id, e)
+            secrets = self._secrets(key_id, e, data)
+            sk = self._seckey(key_id, e, secrets)
             ctr = None
             if not stateless and e["next_counter"] <= max_counter(tuple(e["structure"])):
                 ctr = e["next_counter"]
@@ -241,22 +499,28 @@ class Keystore:
         prefix = b""
         if e.get("kind") == KIND_HYBRID:
             # Weakest first; each part covers the sighash and every part before it.
-            secp_sig = secp256k1.sign_schnorr(bytes.fromhex(e["secp256k1_seckey"]), msg, aux=os.urandom(32))
-            p521_sig = p521.sign_schnorr(bytes.fromhex(e["p521_seckey"]), msg + secp_sig, aux=os.urandom(32))
+            secp_sig = secp256k1.sign_schnorr(bytes.fromhex(secrets["secp256k1_seckey"]), msg, aux=os.urandom(32))
+            p521_sig = p521.sign_schnorr(bytes.fromhex(secrets["p521_seckey"]), msg + secp_sig, aux=os.urandom(32))
             prefix = secp_sig + p521_sig
         sig = shrincs.shrincs_sign(msg + prefix, b"", sk, ctr, None)
         if not isinstance(sig, bytes):
             raise KeystoreError(f"signing failed: {sig}")
         return prefix + sig, ctr
 
-    # --- other secrets (e.g. random lock passwords) ---
+    # --- other secrets (e.g. random lock passwords, Lightning node seeds) ---
     def put_secret(self, name, value_hex):
+        dek = self._dek()
         with self._locked() as data:
-            data.setdefault("secrets", {})[name] = value_hex
+            data.setdefault("secrets", {})[name] = (
+                _seal(dek, value_hex.encode(), f"shrincstx/secret/{name}".encode()) if dek else value_hex)
             self._write(data)
 
     def get_secret(self, name):
-        return self._read().get("secrets", {}).get(name)
+        data = self._read()
+        v = data.get("secrets", {}).get(name)
+        if v is None or not data.get("crypto"):
+            return v
+        return _open(self._dek(data), v, f"shrincstx/secret/{name}".encode(), f"secret {name!r}").decode()
 
 
 def _typed_pubkey(e):

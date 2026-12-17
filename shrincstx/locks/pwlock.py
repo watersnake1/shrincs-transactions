@@ -96,8 +96,12 @@ def _earlier_spends(lock):
 # Commands (usable without argparse)
 # ---------------------------------------------------------------------------
 def new(ctx, name, variant="sig", password=None, *, random=False, owner_key=None,
-        recovery_blocks=common.DEFAULT_RECOVERY_BLOCKS):
-    """Create the lock file. password: bytes, or None with random=True (32 random bytes kept in the keystore)."""
+        recovery_blocks=common.DEFAULT_RECOVERY_BLOCKS, recovery="owner", recovery_pubkey=None):
+    """Create the lock file. password: bytes, or None with random=True (32 random bytes kept in the keystore).
+    recovery: who signs leaf B after recovery_blocks: "owner" (default), "key" (a separate new key) or
+    "external" (recovery_pubkey, an outside key)."""
+    if recovery not in ("owner", "key", "external"):
+        raise LockError("recovery: owner, key or external")
     if variant not in VARIANTS:
         raise LockError(f"--type must be one of {', '.join(VARIANTS)}")
     if random == (password is not None):
@@ -126,16 +130,19 @@ def new(ctx, name, variant="sig", password=None, *, random=False, owner_key=None
     # Two leaves: A is the password path; B lets the owner reclaim an unclaimed coin after
     # `recovery_blocks`. B is also needed because a one-leaf P2MR tree is anyone-can-spend.
     leaf_a = leaf_a_script(variant, digest, owner_pk)
-    leaf_b = common.recovery_leaf(recovery_blocks, [owner_pk, OP_CHECKSIG])
+    rec_pk, rec_record = common.recovery_key(ks, lock_name, recovery, own_pk=owner_pk, pubkey=recovery_pubkey)
+    leaf_b = common.recovery_leaf(recovery_blocks, [rec_pk, OP_CHECKSIG])
     role_a = "password + owner signature" if variant == "sig" else "password only (bare: front-runnable)"
-    role_b = f"owner signature after {recovery_blocks} blocks (CSV)"
+    who = {"owner": "owner", "key": "recovery key", "external": "outside key"}[recovery]
+    role_b = f"{who} signature after {recovery_blocks} blocks (CSV)"
 
     if secret:
         ks.put_secret(secret, pw.hex())  # before the lock file, so a lock never exists without its secret
     lock = common.Lock.create(
         ctx.cfg, name, LOCK_TYPE, [("A", leaf_a, role_a), ("B", leaf_b, role_b)],
-        keys={"owner": common.key_record(ks, owner)},
-        params={"variant": variant, "password_sha256": digest.hex(), "password_secret": secret},
+        keys={"owner": common.key_record(ks, owner), **({"recovery": rec_record} if rec_record else {})},
+        params={"variant": variant, "password_sha256": digest.hex(), "password_secret": secret,
+                "recovery": recovery},
         recovery_blocks=recovery_blocks,
     )
 
@@ -226,16 +233,18 @@ def spend(ctx, name, password=None, *, use_stored=False, to=(), fee_rate=1.0, fe
 
 
 def recover(ctx, name, *, to=(), fee_rate=1.0, fee=None, outpoint=None):
-    """Spend through leaf B: the owner's signature, once the coin is `recovery_blocks` deep."""
+    """Spend through leaf B: the owner's (or recovery key's) signature, once the coin is `recovery_blocks` deep."""
     lock = _load(ctx, name)
+    signer = common.recovery_signer(lock, "owner")
     utxo = common.find_utxo(ctx, lock, outpoint, min_confirmations=lock.data["recovery_blocks"])
     common.recovery_check(lock, utxo)
     csv = lock.data["recovery_blocks"]
     return common.spend_single(
-        ctx, lock, leaf_name="B", signer_key_id=lock.key_id("owner"), extra_items=[],
+        ctx, lock, leaf_name="B", signer_key_id=signer, extra_items=[],
         payments=common.parse_to(ctx, to), sequence=csv,  # BIP 68: nSequence >= the script's CSV value
         fee_rate=fee_rate, fee=fee, utxo=utxo,
-        title=f"pwlock {lock.name}: owner recovery after {csv} blocks",
+        title=f"pwlock {lock.name}: {'owner' if signer == lock.key_id('owner') else 'recovery key'} "
+              f"recovery after {csv} blocks",
     )
 
 
@@ -268,7 +277,12 @@ def _cmd_new(ctx, a):
     pw = None if a.random else _password_arg(a)
     if pw is None and not a.random:
         pw = prompt_password(confirm=True)
-    result = new(ctx, a.name, a.type, pw, random=a.random, owner_key=a.owner_key, recovery_blocks=a.recovery_blocks)
+    rpk = None
+    if getattr(a, "recovery_pubkey", None):
+        from .multisig import parse_pubkey
+        rpk = parse_pubkey(a.recovery_pubkey)[1]
+    result = new(ctx, a.name, a.type, pw, random=a.random, owner_key=a.owner_key, recovery_blocks=a.recovery_blocks,
+                 recovery=getattr(a, "recovery", "owner"), recovery_pubkey=rpk)
     if a.password is not None:
         result["warnings"].insert(0, "--password is visible in shell history and the process list; "
                                      "prefer --password-file or --random")
@@ -328,6 +342,9 @@ def register(sub):
     n.add_argument("--owner-key", metavar="KEY_ID", help="keystore key for signing and recovery (default NAME-owner)")
     n.add_argument("--recovery-blocks", type=int, default=common.DEFAULT_RECOVERY_BLOCKS,
                    help=f"leaf B's CSV delay (default {common.DEFAULT_RECOVERY_BLOCKS})")
+    n.add_argument("--recovery", choices=["owner", "key", "external"], default="owner",
+                   help="who signs leaf B: the owner key (default), a separate new key, or an outside key")
+    n.add_argument("--recovery-pubkey", metavar="PUBHEX|PUBFILE.json", help="with --recovery external")
     n.set_defaults(func=_cmd_new)
 
     s = psub.add_parser("spend", help="spend with the password (leaf A); default: the stored or a typed password")

@@ -34,6 +34,17 @@ class FakeNode:
         return {"value": Decimal(u[0]) / Decimal(100_000_000), "scriptPubKey": {"hex": u[1].hex()},
                 "confirmations": u[2]}
 
+    def call(self, method, *params, wallet=None, named=False):
+        if method == "scantxoutset":
+            want = {bytes.fromhex(d[4:-1]) for d in params[1]}  # raw(<hex>)
+            return {"success": True, "unspents": [
+                {"txid": t, "vout": v, "scriptPubKey": k.hex(), "amount": Decimal(s) / Decimal(100_000_000),
+                 "height": 1} for (t, v), (s, k, _) in self.utxos.items() if k in want]}
+        if method == "getbestblockhash":  # changes whenever the coins do, like a new block would
+            import hashlib
+            return hashlib.sha256(repr(sorted(self.utxos.items())).encode()).hexdigest()
+        raise AttributeError(f"FakeNode has no RPC {method}")
+
     def testmempoolaccept(self, tx_hex):
         self.accepted.append(tx_hex)
         return {"allowed": True}
